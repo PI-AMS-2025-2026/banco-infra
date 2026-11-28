@@ -200,7 +200,9 @@ aplicada: o código antigo passaria a rodar sobre um schema novo.
 
 **Status:** Aceita — **parcialmente substituída** pelo
 [ADR-013](#adr-013--implantação-na-aws-learner-lab-um-ambiente-de-homologação-por-conta-bootstrap-por-script)
-no item "AWS" (2026-11-23) · **Data:** 2026-10-08 · **Revisar quando:** a
+no item "AWS" (2026-11-23) e pelo
+[ADR-014](#adr-014--cloudformation-e-monitoramento-básico-com-cloudwatch-na-homologação-da-aws)
+no item "Monitoramento", só para a AWS (2026-11-28) · **Data:** 2026-10-08 · **Revisar quando:** a
 aplicação for exposta fora da rede da Fatec, ou houver usuários reais
 
 **Contexto.** Há tempo limitado e um servidor local disponível. A tentação é
@@ -213,7 +215,7 @@ Ubuntu local. Ficam explicitamente **fora do escopo**:
 | --- | --- | --- |
 | **AWS** (ou qualquer nuvem) | ponto único de falha; sem disponibilidade fora da rede local | exposição pública ou requisito de uptime — **atualizado pelo ADR-013:** a AWS passa a hospedar um ambiente de **homologação** por aluno (Learner Lab); a **produção** continua local e este item segue valendo para ela |
 | **Proxy reverso + TLS/HTTPS** | tráfego em HTTP puro, acesso por `host:porta`; cookies/JWT trafegam sem cifra | qualquer acesso fora da rede confiável |
-| **Monitoramento e alertas** | falha só é percebida por quem olhar; sem métricas históricas | antes de ter usuários reais |
+| **Monitoramento e alertas** | falha só é percebida por quem olhar; sem métricas históricas | antes de ter usuários reais — **atualizado pelo ADR-014:** a homologação na AWS criada pelo CloudFormation tem dashboard e alarmes do CloudWatch; o servidor local continua sem monitoramento |
 | **Cópia de backups para fora do host** | dump e banco na mesma máquina: perda do host = perda dos dois | assim que houver dado que não se possa perder |
 
 **Consequências.**
@@ -492,3 +494,64 @@ RDS sem Multi-AZ, instâncias paradas ao fim da sessão e orçamento finito.
   enquanto os repos de aplicação não publicarem multi-arquitetura.
 - Mudanças de versão (tags) são feitas reexecutando o bootstrap em cada
   instância — manual, como a disciplina exige.
+
+---
+
+## ADR-014 — CloudFormation e monitoramento básico com CloudWatch na homologação da AWS
+
+**Status:** Aceita — pendente do primeiro ciclo completo no Learner Lab ·
+**Data:** 2026-11-28 · **Complementa:** o [ADR-013](#adr-013--implantação-na-aws-learner-lab-um-ambiente-de-homologação-por-conta-bootstrap-por-script)
+(alternativa C) · **Substitui parcialmente:** o item "Monitoramento" do
+[ADR-007](#adr-007--escopo-desta-fase-servidor-local-sem-aws-tls-ou-monitoramento),
+só para a AWS
+
+**Contexto.** A implantação manual do ADR-013 foi feita com sucesso no Learner
+Lab. Ela leva cerca de uma hora de cliques, é fácil errar um campo (porta do
+Target Group, SG, banco inicial do RDS) e não deixa registro do que foi
+criado. A falha da aplicação só é percebida por quem abrir o site: o ADR-007
+deixou o monitoramento fora do escopo. A estrutura do ADR-013 já foi pensada
+para virar template (`aws/PARAMETERS.md`, user data sem `${...}`).
+
+**Alternativas.**
+
+| | Alternativa | Por que sim / por que não |
+| --- | --- | --- |
+| A | Continuar só com o console e montar dashboard/alarmes à mão | Nada a manter no repositório, mas cada aluno repete o trabalho e os erros, e o monitoramento fica diferente em cada conta. |
+| B | **Um template CloudFormation com a mesma topologia e o monitoramento nativo (métricas do ALB, EC2 e RDS + SNS)** | Um clique cria e outro destrói tudo; o monitoramento sai igual para todos; não exige agente nem IAM novo. **Escolhida.** |
+| C | B + CloudWatch Agent (memória/disco) e logs dos containers no CloudWatch Logs | Mais visibilidade, mas depende de permissões do `LabRole` ainda não testadas (`logs:PutLogEvents`, `cloudwatch:PutMetricData`) e mexe no bootstrap e no compose. Fica como próximo passo. |
+| D | Terraform ou CDK | Exigiria instalar ferramenta e guardar estado fora da conta; o CloudFormation já está no Learner Lab e a stack é o próprio estado. |
+
+**Decisão.**
+
+- `aws/cloudformation/gini.yaml` cria o mesmo ambiente do runbook manual, com
+  os mesmos nomes (prefixo `NamePrefix`, padrão `gini`), sem nenhum recurso
+  IAM (usa `LabInstanceProfile`).
+- O `UserData` do launch template é o texto de `aws/user-data.sh` com os
+  valores trocados por `Fn::Sub`; o DNS do ALB e o endpoint do RDS chegam por
+  `Fn::GetAtt`. `aws/tests/test-cfn-user-data.sh` impede que os dois divirjam.
+  O bootstrap **não muda**.
+- Monitoramento (`EnableMonitoring=true`): tópico SNS com e-mail opcional, 11
+  alarmes (aplicação fora do ar e sem redundância por Target Group, 5xx,
+  latência, status check das EC2, CPU/armazenamento/memória do RDS) e um
+  dashboard. Só métricas nativas da AWS.
+- O processo manual continua documentado e válido: é o que a disciplina exige
+  e o que está provado no lab. O template é a forma recomendada depois do
+  primeiro ciclo completo de validação.
+
+**Consequências.**
+
+- Criar e destruir o ambiente vira uma operação só, com a ordem de dependências
+  garantida pelo CloudFormation (o ALB e o RDS existem antes das instâncias).
+- Duas fontes da topologia (runbook e template) precisam andar juntas; o
+  `aws/PARAMETERS.md` é o contrato entre elas.
+- Atualizar tags pela stack **substitui as instâncias** (o user data muda):
+  alguns minutos fora do ar a cada atualização. Aceitável em homologação.
+- `CREATE_COMPLETE` não garante a aplicação no ar (sem `cfn-signal`, para não
+  colocar lógica no user data); o alarme `…-fora-do-ar` cobre essa lacuna.
+- Os alarmes `…-fora-do-ar` disparam na criação e sempre que as instâncias são
+  paradas — esperado, documentado.
+- Segredos `NoEcho` continuam visíveis no user data (mesmo risco do ADR-013).
+- O servidor local (produção) continua sem monitoramento: o item do ADR-007
+  segue valendo para ele.
+- Custo do monitoramento praticamente zero (camada gratuita do CloudWatch; o
+  11º alarme ≈ US$ 0,10/mês).
