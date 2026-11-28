@@ -1,0 +1,828 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Gini - homologacao no AWS Academy Learner Lab: VPC (2 AZs, sem NAT), RDS
+  PostgreSQL 17, ALB com listeners 80/8080, 2 EC2 com Docker Compose
+  (aws/bootstrap-ec2.sh) e monitoramento basico com CloudWatch + SNS.
+  Procedimento: aws/cloudformation/README.md. Contrato: aws/PARAMETERS.md.
+
+# ---------------------------------------------------------------------------
+# Convenções
+#   - Nenhum recurso IAM: o Learner Lab não permite. As instâncias usam o
+#     LabInstanceProfile existente.
+#   - Nomes derivados de NamePrefix (padrão `gini`), iguais aos do runbook
+#     manual (gini-lb, gini-tg-frontend, ...). Use outro prefixo se o ambiente
+#     manual ainda existir na conta.
+#   - O UserData do LaunchTemplate é o MESMO texto de aws/user-data.sh, com os
+#     valores trocados por referências do Fn::Sub. Ao alterar um, altere o
+#     outro: aws/tests/test-cfn-user-data.sh confere os dois.
+# ---------------------------------------------------------------------------
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: "Aplicação" }
+        Parameters: [BackendTag, FrontendTag, InfraRef, AppEnvironment, EnableMailpit]
+      - Label: { default: "Segredos (gere com: openssl rand -hex 32)" }
+        Parameters: [DbPassword, JwtSecret]
+      - Label: { default: "Banco (RDS)" }
+        Parameters: [DbName, DbUser, DbEngineVersion, DbInstanceClass]
+      - Label: { default: "Instâncias" }
+        Parameters: [InstanceType, AmiId, InstanceProfileName]
+      - Label: { default: "Monitoramento" }
+        Parameters: [EnableMonitoring, AlertEmail]
+      - Label: { default: "Avançado" }
+        Parameters: [NamePrefix, BackendImage, FrontendImage]
+    ParameterLabels:
+      BackendTag: { default: "Tag do backend (sha-<7>)" }
+      FrontendTag: { default: "Tag do frontend (sha-<7>, imagem única)" }
+      InfraRef: { default: "Tag ou commit do banco-infra" }
+      DbPassword: { default: "Senha principal do RDS" }
+      JwtSecret: { default: "JWT_SECRET" }
+      AlertEmail: { default: "E-mail para os alertas (opcional)" }
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: gini
+    AllowedPattern: "^[a-z][a-z0-9-]{0,14}$"
+    ConstraintDescription: minúsculas, dígitos e hífen; até 15 caracteres, começando por letra.
+    Description: Prefixo dos nomes dos recursos (gini-lb, gini-db, ...).
+
+  # --- Aplicação ------------------------------------------------------------
+  BackendTag:
+    Type: String
+    AllowedPattern: "^sha-[0-9a-f]{7}$"
+    ConstraintDescription: tag imutável no formato sha-<7 hexadecimais>.
+    Description: Tag da imagem do backend no ghcr.io.
+  FrontendTag:
+    Type: String
+    AllowedPattern: "^sha-[0-9a-f]{7}$"
+    ConstraintDescription: tag imutável no formato sha-<7 hexadecimais> (imagem única).
+    Description: Tag da imagem única do frontend (rótulo br.fatec.gini.runtime-api-url=true).
+  BackendImage:
+    Type: String
+    Default: ghcr.io/pi-ams-2025-2026/backend-java
+    AllowedPattern: "^[a-z0-9][a-z0-9._/-]*$"
+    Description: Imagem do backend, sem tag.
+  FrontendImage:
+    Type: String
+    Default: ghcr.io/pi-ams-2025-2026/frontend-nextjs
+    AllowedPattern: "^[a-z0-9][a-z0-9._/-]*$"
+    Description: Imagem do frontend, sem tag.
+  InfraRef:
+    Type: String
+    AllowedPattern: "^[A-Za-z0-9._/-]{1,100}$"
+    Description: Tag ou commit deste repositório de onde as instâncias baixam o bootstrap e o compose.
+  AppEnvironment:
+    Type: String
+    Default: staging
+    AllowedValues: [dev, staging]
+    Description: Ambiente lógico da aplicação (na AWS, homologação).
+  EnableMailpit:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Caixa de entrada de teste para o e-mail de recuperação de senha.
+
+  # --- Segredos -------------------------------------------------------------
+  DbPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    MaxLength: 128
+    AllowedPattern: '^[^\s/''"@\\`$]+$'
+    ConstraintDescription: 8 a 128 caracteres, sem espaço, / ' " @ \ ` $ (use openssl rand -hex 32).
+    Description: Senha principal do RDS. Fica oculta no CloudFormation, mas é visível no user data das instâncias.
+  JwtSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    MaxLength: 512
+    AllowedPattern: "^[A-Za-z0-9+/=_.-]+$"
+    ConstraintDescription: 32 a 512 caracteres de [A-Za-z0-9+/=_.-] (use openssl rand -hex 32).
+    Description: Segredo dos JWT, igual nas duas instâncias.
+
+  # --- Banco ----------------------------------------------------------------
+  DbName:
+    Type: String
+    Default: gini
+    AllowedPattern: "^[A-Za-z][A-Za-z0-9_]{0,62}$"
+    Description: Banco inicial criado no RDS.
+  DbUser:
+    Type: String
+    Default: gini_admin
+    AllowedPattern: "^[A-Za-z][A-Za-z0-9_]{0,62}$"
+    Description: Usuário principal do RDS.
+  DbEngineVersion:
+    Type: String
+    Default: "17"
+    AllowedPattern: "^[0-9]+(\\.[0-9]+)?$"
+    Description: Versão do PostgreSQL (major, ex. 17, ou major.minor). A major deve bater com o ADR-008.
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    AllowedValues: [db.t4g.micro, db.t3.micro, db.t4g.small, db.t3.small]
+    Description: Classe do RDS (o Learner Lab permite de micro a medium, sem Multi-AZ).
+
+  # --- Instâncias -----------------------------------------------------------
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues: [t3.micro, t3.small, t3.medium]
+    Description: Tipo das EC2 (x86_64; as imagens são só amd64). t3.micro só aceitando o risco de memória.
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: AMI Amazon Linux 2023 x86_64 (parâmetro público do SSM).
+  InstanceProfileName:
+    Type: String
+    Default: LabInstanceProfile
+    Description: Perfil de instância existente (Session Manager e leitura da API do ELB).
+
+  # --- Monitoramento --------------------------------------------------------
+  EnableMonitoring:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Cria o dashboard, os alarmes do CloudWatch e o tópico SNS de alertas.
+  AlertEmail:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"
+    ConstraintDescription: vazio ou um endereço de e-mail.
+    Description: E-mail que recebe os alertas (confirme a assinatura no e-mail da AWS). Vazio = sem notificação.
+
+Conditions:
+  ComMonitoramento: !Equals [!Ref EnableMonitoring, "true"]
+  ComEmail: !And
+    - !Condition ComMonitoramento
+    - !Not [!Equals [!Ref AlertEmail, ""]]
+
+Resources:
+  # =========================================================================
+  # Rede — VPC com 2 AZs, 2 sub-redes públicas e 2 privadas, sem NAT
+  # =========================================================================
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-vpc" }]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-igw" }]
+
+  VpcGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  SubnetPublicA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.0.0/20
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-subnet-public1" }]
+
+  SubnetPublicB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.16.0/20
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-subnet-public2" }]
+
+  SubnetPrivateA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.128.0/20
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-subnet-private1" }]
+
+  SubnetPrivateB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.144.0/20
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-subnet-private2" }]
+
+  RouteTablePublic:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-rtb-public" }]
+
+  RoutePublicDefault:
+    Type: AWS::EC2::Route
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      RouteTableId: !Ref RouteTablePublic
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetPublicARouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetPublicA
+      RouteTableId: !Ref RouteTablePublic
+
+  SubnetPublicBRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetPublicB
+      RouteTableId: !Ref RouteTablePublic
+
+  # Sem rota para a internet: as sub-redes privadas só hospedam o RDS.
+  RouteTablePrivate:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-rtb-private" }]
+
+  SubnetPrivateARouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetPrivateA
+      RouteTableId: !Ref RouteTablePrivate
+
+  SubnetPrivateBRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetPrivateB
+      RouteTableId: !Ref RouteTablePrivate
+
+  # =========================================================================
+  # Security Groups em cadeia: internet → ALB → EC2 → RDS. Sem SSH.
+  # =========================================================================
+  SgAlb:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${NamePrefix}-sg-alb"
+      GroupDescription: ALB - HTTP 80 (frontend) e 8080 (API) da internet
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: frontend }
+        - { IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: 0.0.0.0/0, Description: API chamada pelo navegador }
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-sg-alb" }]
+
+  SgEc2:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${NamePrefix}-sg-ec2"
+      GroupDescription: EC2 - 3000 e 8080 somente a partir do ALB; acesso por Session Manager
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 3000, ToPort: 3000, SourceSecurityGroupId: !Ref SgAlb, Description: frontend via ALB }
+        - { IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref SgAlb, Description: backend via ALB }
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-sg-ec2" }]
+
+  SgDb:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${NamePrefix}-sg-bd"
+      GroupDescription: RDS - 5432 somente a partir das EC2
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref SgEc2, Description: backend das instancias }
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-sg-bd" }]
+
+  # =========================================================================
+  # RDS PostgreSQL — Single-AZ, privado, banco inicial criado
+  # =========================================================================
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub "${NamePrefix}-db-subnets"
+      DBSubnetGroupDescription: Sub-redes privadas do RDS Gini
+      SubnetIds: [!Ref SubnetPrivateA, !Ref SubnetPrivateB]
+
+  GiniDb:
+    Type: AWS::RDS::DBInstance
+    # Laboratório: excluir a stack apaga o banco sem snapshot final.
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Metadata:
+      cfn-lint:
+        config:
+          # W1011 sugere {{resolve:ssm-secure:...}}. Não resolve aqui: a mesma
+          # senha precisa chegar ao UserData, que não aceita referência
+          # dinâmica segura. Risco aceito no ADR-013 / ADR-014.
+          ignore_checks: [W1011]
+    Properties:
+      DBInstanceIdentifier: !Sub "${NamePrefix}-db"
+      Engine: postgres
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: "20"
+      StorageType: gp3
+      StorageEncrypted: true
+      MultiAZ: false
+      PubliclyAccessible: false
+      DBName: !Ref DbName
+      MasterUsername: !Ref DbUser
+      MasterUserPassword: !Ref DbPassword
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups: [!Ref SgDb]
+      BackupRetentionPeriod: 1
+      DeleteAutomatedBackups: true
+      DeletionProtection: false
+      EnablePerformanceInsights: false
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-db" }]
+
+  # =========================================================================
+  # ALB — criado ANTES das instâncias (o DNS entra no user data)
+  # =========================================================================
+  GiniLb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      Name: !Sub "${NamePrefix}-lb"
+      Scheme: internet-facing
+      Type: application
+      IpAddressType: ipv4
+      Subnets: [!Ref SubnetPublicA, !Ref SubnetPublicB]
+      SecurityGroups: [!Ref SgAlb]
+
+  # =========================================================================
+  # Instâncias — launch template com o user data de aws/user-data.sh
+  # =========================================================================
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${NamePrefix}-template"
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Name: !Ref InstanceProfileName
+        SecurityGroupIds: [!Ref SgEc2]
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeSize: 20
+              VolumeType: gp3
+              DeleteOnTermination: true
+        # BEGIN USER DATA — espelho de aws/user-data.sh (bloco PREENCHA AQUI
+        # com referências do template). Não use cifrão + chave do bash aqui.
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            # Gerado pelo CloudFormation (stack ${AWS::StackName}) a partir de aws/user-data.sh.
+            # ATENÇÃO: este texto não é sigiloso (console e metadados da instância).
+            set -euo pipefail
+
+            export RDS_ENDPOINT='${GiniDb.Endpoint.Address}'
+            export DB_USER='${DbUser}'
+            export DB_PASSWORD='${DbPassword}'
+            export JWT_SECRET='${JwtSecret}'
+            export BACKEND_TAG='${BackendTag}'
+            export FRONTEND_TAG='${FrontendTag}'
+            export INFRA_REF='${InfraRef}'
+
+            export DB_NAME='${DbName}'
+            export ALB_NAME='${GiniLb.LoadBalancerName}'
+            export ALB_DNS='${GiniLb.DNSName}'
+            export APP_ENVIRONMENT='${AppEnvironment}'
+            export ENABLE_MAILPIT='${EnableMailpit}'
+            export BACKEND_IMAGE='${BackendImage}'
+            export FRONTEND_IMAGE='${FrontendImage}'
+            export AWS_REGION='${AWS::Region}'
+
+            curl -fsSL --retry 5 --retry-delay 5 -o /root/gini-bootstrap-ec2.sh \
+              "https://raw.githubusercontent.com/PI-AMS-2025-2026/banco-infra/$INFRA_REF/aws/bootstrap-ec2.sh"
+            bash /root/gini-bootstrap-ec2.sh
+        # END USER DATA
+
+  App1:
+    Type: AWS::EC2::Instance
+    DependsOn: [RoutePublicDefault, SubnetPublicARouteTable]
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      SubnetId: !Ref SubnetPublicA
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-app1" }]
+
+  App2:
+    Type: AWS::EC2::Instance
+    DependsOn: [RoutePublicDefault, SubnetPublicBRouteTable]
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      SubnetId: !Ref SubnetPublicB
+      Tags: [{ Key: Name, Value: !Sub "${NamePrefix}-app2" }]
+
+  # =========================================================================
+  # Target Groups e listeners
+  # =========================================================================
+  TgFrontend:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${NamePrefix}-tg-frontend"
+      TargetType: instance
+      Protocol: HTTP
+      Port: 3000
+      ProtocolVersion: HTTP1
+      VpcId: !Ref Vpc
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /api/health
+      HealthCheckPort: traffic-port
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: "200" }
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+      Targets:
+        - { Id: !Ref App1, Port: 3000 }
+        - { Id: !Ref App2, Port: 3000 }
+
+  TgBackend:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${NamePrefix}-tg-backend"
+      TargetType: instance
+      Protocol: HTTP
+      Port: 8080
+      ProtocolVersion: HTTP1
+      VpcId: !Ref Vpc
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /actuator/health
+      HealthCheckPort: traffic-port
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: "200" }
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+      Targets:
+        - { Id: !Ref App1, Port: 8080 }
+        - { Id: !Ref App2, Port: 8080 }
+
+  ListenerHttp80:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref GiniLb
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - { Type: forward, TargetGroupArn: !Ref TgFrontend }
+
+  ListenerHttp8080:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref GiniLb
+      Protocol: HTTP
+      Port: 8080
+      DefaultActions:
+        - { Type: forward, TargetGroupArn: !Ref TgBackend }
+
+  # =========================================================================
+  # Monitoramento — SNS + alarmes + dashboard (condição ComMonitoramento)
+  # Métricas nativas da AWS (sem agente): ALB, Target Groups, EC2 e RDS.
+  # =========================================================================
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: ComMonitoramento
+    Properties:
+      TopicName: !Sub "${NamePrefix}-alertas"
+      DisplayName: Gini AWS alertas
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: ComEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # --- Disponibilidade da aplicação (vista pelo ALB) ------------------------
+  AlarmFrontendSemAlvos:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ComMonitoramento
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-frontend-fora-do-ar"
+      AlarmDescription: CRITICO - nenhuma instancia saudavel no Target Group do frontend (site fora do ar).
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Dimensions:
+        - { Name: LoadBalancer, Value: !GetAtt GiniLb.LoadBalancerFullName }
+        - { Name: TargetGroup, Value: !GetAtt TgFrontend.TargetGroupFullName }
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  AlarmBackendSemAlvos:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ComMonitoramento
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-backend-fora-do-ar"
+      AlarmDescription: CRITICO - nenhuma instancia saudavel no Target Group do backend (API fora do ar).
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Dimensions:
+        - { Name: LoadBalancer, Value: !GetAtt GiniLb.LoadBalancerFullName }
+        - { Name: TargetGroup, Value: !GetAtt TgBackend.TargetGroupFullName }
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  AlarmFrontendInstanciaNaoIntegra:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ComMonitoramento
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-frontend-instancia-nao-integra"
+      AlarmDescription: AVISO - ao menos uma instancia nao integra no Target Group do frontend (sem redundancia).
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - { Name: LoadBalancer, Value: !GetAtt GiniLb.LoadBalancerFullName }
+        - { Name: TargetGroup, Value: !GetAtt TgFrontend.TargetGroupFullName }
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  AlarmBackendInstanciaNaoIntegra:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ComMonitoramento
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-backend-instancia-nao-integra"
+      AlarmDescription: AVISO - ao menos uma instancia nao integra no Target Group do backend (sem redundancia).
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - { Name: LoadBalancer, Value: !GetAtt GiniLb.LoadBalancerFullName }
+        - { Name: TargetGroup, Value: !GetAtt TgBackend.TargetGroupFullName }
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  AlarmErros5xx:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ComMonitoramento
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-erros-5xx"
+      AlarmDescription: AVISO - 10 ou mais respostas 5xx das instancias em 5 minutos.
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - { Name: LoadBalancer, Value: !GetAtt GiniLb.LoadBalancerFullName }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  AlarmLatencia:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ComMonitoramento
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-latencia-alta"
+      AlarmDescription: AVISO - tempo medio de resposta das instancias acima de 2 s por 10 minutos.
+      Namespace: AWS/ApplicationELB
+      MetricName: TargetResponseTime
+      Dimensions:
+        - { Name: LoadBalancer, Value: !GetAtt GiniLb.LoadBalancerFullName }
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 2
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  # --- Infraestrutura -------------------------------------------------------
+  AlarmApp1StatusCheck:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ComMonitoramento
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-app1-status-check"
+      AlarmDescription: CRITICO - verificacao de status da instancia app1 falhou.
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed
+      Dimensions: [{ Name: InstanceId, Value: !Ref App1 }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  AlarmApp2StatusCheck:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ComMonitoramento
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-app2-status-check"
+      AlarmDescription: CRITICO - verificacao de status da instancia app2 falhou.
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed
+      Dimensions: [{ Name: InstanceId, Value: !Ref App2 }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  AlarmDbCpu:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ComMonitoramento
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-db-cpu-alta"
+      AlarmDescription: AVISO - CPU do RDS acima de 80% por 15 minutos.
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions: [{ Name: DBInstanceIdentifier, Value: !Ref GiniDb }]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  AlarmDbArmazenamento:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ComMonitoramento
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-db-armazenamento-baixo"
+      AlarmDescription: AVISO - menos de 2 GiB livres no RDS.
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions: [{ Name: DBInstanceIdentifier, Value: !Ref GiniDb }]
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 2147483648
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  AlarmDbMemoria:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ComMonitoramento
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-db-memoria-baixa"
+      AlarmDescription: AVISO - menos de 64 MiB de memoria livre no RDS por 15 minutos.
+      Namespace: AWS/RDS
+      MetricName: FreeableMemory
+      Dimensions: [{ Name: DBInstanceIdentifier, Value: !Ref GiniDb }]
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 67108864
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Condition: ComMonitoramento
+    Properties:
+      DashboardName: !Sub "${NamePrefix}-aws"
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 2,
+                "properties": { "markdown": "## Gini — homologação na AWS (${AWS::StackName})\nFrontend: http://${LbDns} · API: http://${LbDns}:8080 · Métricas nativas da AWS (sem memória/disco das EC2)." } },
+              { "type": "alarm", "x": 0, "y": 2, "width": 24, "height": 4,
+                "properties": { "title": "Alarmes", "alarms": [
+                  "${A1}", "${A2}", "${A3}", "${A4}", "${A5}", "${A6}",
+                  "${A7}", "${A8}", "${A9}", "${A10}", "${A11}" ] } },
+              { "type": "metric", "x": 0, "y": 6, "width": 12, "height": 6,
+                "properties": { "title": "Instâncias saudáveis por Target Group", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Minimum", "period": 60,
+                  "metrics": [
+                    [ "AWS/ApplicationELB", "HealthyHostCount", "TargetGroup", "${TgFe}", "LoadBalancer", "${Lb}", { "label": "frontend" } ],
+                    [ "AWS/ApplicationELB", "HealthyHostCount", "TargetGroup", "${TgBe}", "LoadBalancer", "${Lb}", { "label": "backend" } ] ],
+                  "yAxis": { "left": { "min": 0, "max": 2 } } } },
+              { "type": "metric", "x": 12, "y": 6, "width": 12, "height": 6,
+                "properties": { "title": "Requisições e erros (ALB)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [
+                    [ "AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${Lb}", { "label": "requisições" } ],
+                    [ "AWS/ApplicationELB", "HTTPCode_Target_4XX_Count", "LoadBalancer", "${Lb}", { "label": "4xx das instâncias" } ],
+                    [ "AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", "${Lb}", { "label": "5xx das instâncias" } ],
+                    [ "AWS/ApplicationELB", "HTTPCode_ELB_5XX_Count", "LoadBalancer", "${Lb}", { "label": "5xx do ALB" } ] ] } },
+              { "type": "metric", "x": 0, "y": 12, "width": 12, "height": 6,
+                "properties": { "title": "Tempo de resposta (s)", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                  "metrics": [
+                    [ "AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${Lb}", { "stat": "Average", "label": "média" } ],
+                    [ "AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${Lb}", { "stat": "p90", "label": "p90" } ] ] } },
+              { "type": "metric", "x": 12, "y": 12, "width": 12, "height": 6,
+                "properties": { "title": "CPU das instâncias (%)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,
+                  "metrics": [
+                    [ "AWS/EC2", "CPUUtilization", "InstanceId", "${App1}", { "label": "app1" } ],
+                    [ "AWS/EC2", "CPUUtilization", "InstanceId", "${App2}", { "label": "app2" } ] ],
+                  "yAxis": { "left": { "min": 0, "max": 100 } } } },
+              { "type": "metric", "x": 0, "y": 18, "width": 12, "height": 6,
+                "properties": { "title": "Créditos de CPU (t3)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Minimum", "period": 300,
+                  "metrics": [
+                    [ "AWS/EC2", "CPUCreditBalance", "InstanceId", "${App1}", { "label": "app1" } ],
+                    [ "AWS/EC2", "CPUCreditBalance", "InstanceId", "${App2}", { "label": "app2" } ] ] } },
+              { "type": "metric", "x": 12, "y": 18, "width": 12, "height": 6,
+                "properties": { "title": "RDS — CPU (%) e conexões", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,
+                  "metrics": [
+                    [ "AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${Db}", { "label": "CPU" } ],
+                    [ "AWS/RDS", "DatabaseConnections", "DBInstanceIdentifier", "${Db}", { "label": "conexões", "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 0, "y": 24, "width": 24, "height": 6,
+                "properties": { "title": "RDS — memória e armazenamento livres (bytes)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Minimum", "period": 300,
+                  "metrics": [
+                    [ "AWS/RDS", "FreeableMemory", "DBInstanceIdentifier", "${Db}", { "label": "memória livre" } ],
+                    [ "AWS/RDS", "FreeStorageSpace", "DBInstanceIdentifier", "${Db}", { "label": "armazenamento livre", "yAxis": "right" } ] ] } }
+            ]
+          }
+        - Lb: !GetAtt GiniLb.LoadBalancerFullName
+          LbDns: !GetAtt GiniLb.DNSName
+          TgFe: !GetAtt TgFrontend.TargetGroupFullName
+          TgBe: !GetAtt TgBackend.TargetGroupFullName
+          Db: !Ref GiniDb
+          A1: !GetAtt AlarmFrontendSemAlvos.Arn
+          A2: !GetAtt AlarmBackendSemAlvos.Arn
+          A3: !GetAtt AlarmFrontendInstanciaNaoIntegra.Arn
+          A4: !GetAtt AlarmBackendInstanciaNaoIntegra.Arn
+          A5: !GetAtt AlarmErros5xx.Arn
+          A6: !GetAtt AlarmLatencia.Arn
+          A7: !GetAtt AlarmApp1StatusCheck.Arn
+          A8: !GetAtt AlarmApp2StatusCheck.Arn
+          A9: !GetAtt AlarmDbCpu.Arn
+          A10: !GetAtt AlarmDbArmazenamento.Arn
+          A11: !GetAtt AlarmDbMemoria.Arn
+
+Outputs:
+  AppUrl:
+    Description: Frontend (abra no navegador, em HTTP)
+    Value: !Sub "http://${GiniLb.DNSName}"
+  ApiUrl:
+    Description: API usada pelo navegador
+    Value: !Sub "http://${GiniLb.DNSName}:8080"
+  LoadBalancerDns:
+    Description: DNS do ALB
+    Value: !GetAtt GiniLb.DNSName
+  RdsEndpoint:
+    Description: Endpoint do RDS (privado)
+    Value: !GetAtt GiniDb.Endpoint.Address
+  App1Id:
+    Description: ID da instância app1 (Session Manager / túnel do Mailpit)
+    Value: !Ref App1
+  App2Id:
+    Description: ID da instância app2 (Session Manager / túnel do Mailpit)
+    Value: !Ref App2
+  DashboardUrl:
+    Condition: ComMonitoramento
+    Description: Dashboard do CloudWatch
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}"
+  AlertTopicArn:
+    Condition: ComMonitoramento
+    Description: Tópico SNS dos alertas (assine outros e-mails por aqui)
+    Value: !Ref AlertTopic
+  Lembrete:
+    Description: Custo
+    Value: O ALB e o RDS cobram enquanto existirem. Ao terminar, exclua a stack.
