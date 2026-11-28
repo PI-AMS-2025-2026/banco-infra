@@ -60,6 +60,13 @@ O roteiro manual anterior (Notion) usava a mesma topologia (VPC com 2 AZs, RDS,
 Ordem de criação: **VPC → SGs → RDS → Target Groups → ALB → launch template →
 instâncias → registro nos Target Groups.**
 
+> **Alternativa com uma stack:** o template
+> [`aws/cloudformation/gini.yaml`](../aws/cloudformation/gini.yaml) cria tudo
+> o que este runbook cria, com os mesmos nomes, e acrescenta dashboard e
+> alarmes do CloudWatch. Ver [`aws/cloudformation/README.md`](../aws/cloudformation/README.md).
+> Este runbook continua sendo a referência do processo manual e serve para o
+> troubleshooting dos dois caminhos (§11, §12 e §16).
+
 ---
 
 ## 1. Antes de começar

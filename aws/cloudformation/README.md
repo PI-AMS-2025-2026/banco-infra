@@ -1,159 +1,255 @@
-# CloudFormation — desenho do template (fase futura)
+# CloudFormation — homologação na AWS com uma stack
 
-> **Status:** só desenho. Nenhum template é versionado nesta fase: um template
-> parcial ou não validado daria a falsa impressão de que a implantação por
-> CloudFormation funciona. O procedimento vigente é o manual
-> ([`docs/aws-learner-lab.md`](../../docs/aws-learner-lab.md)).
+O template [`gini.yaml`](gini.yaml) cria, numa única stack, **o mesmo
+ambiente** do runbook manual ([`docs/aws-learner-lab.md`](../../docs/aws-learner-lab.md))
+e acrescenta o **monitoramento básico com CloudWatch**:
 
-O template futuro (`aws/cloudformation/gini.yaml`) reproduz **exatamente** o
-runbook, recurso por recurso. O contrato de valores está em
-[`../PARAMETERS.md`](../PARAMETERS.md): cada linha de lá vira um `Parameter`,
-um atributo de recurso ou um `Fn::GetAtt` aqui.
+- VPC com 2 AZs (2 sub-redes públicas e 2 privadas, sem NAT);
+- Security Groups em cadeia (internet → ALB → EC2 → RDS), sem SSH;
+- RDS PostgreSQL 17 privado, com o banco inicial criado;
+- ALB com listeners 80 (frontend) e 8080 (API) e os dois Target Groups;
+- launch template com o user data de [`../user-data.sh`](../user-data.sh) e
+  as duas instâncias, uma em cada AZ;
+- **dashboard, 11 alarmes e um tópico SNS de alertas** (opcional, §6).
+
+Decisão: [ADR-014](../../docs/decisoes-tecnicas.md#adr-014--cloudformation-e-monitoramento-básico-com-cloudwatch-na-homologação-da-aws).
+Contrato de parâmetros: [`../PARAMETERS.md`](../PARAMETERS.md).
+
+> **Status:** validado estaticamente (`cfn-lint`, teste de sincronia do user
+> data e `DRY_RUN` do bootstrap com o user data gerado). **Falta o primeiro
+> ciclo completo no Learner Lab** (§9). Até lá, o processo de referência
+> continua sendo o manual.
+
+A stack continua sendo criada **à mão** (console ou CloudShell). Não há deploy
+automático: as credenciais do Learner Lab expiram a cada sessão.
 
 ---
 
-## 1. Parameters
+## 1. Antes de começar
 
-Derivados de [`PARAMETERS.md` §1](../PARAMETERS.md#1-parâmetros-do-bootstrap):
+- [ ] **Região `us-east-1`** (ou `us-west-2`), conferida no painel do lab.
+- [ ] **Orçamento:** a stack custa o mesmo que o ambiente manual
+      (≈ US$ 0,10/h ligada; [runbook §14](../../docs/aws-learner-lab.md#14-fim-da-sessão-o-que-acontece-e-custos)).
+- [ ] **O ambiente manual ainda existe?** Os nomes colidem (`gini-lb`,
+      `gini-db`, …). Destrua-o antes ([runbook §15](../../docs/aws-learner-lab.md#15-destruir-tudo))
+      **ou** use outro `NamePrefix` (ex.: `gini2`). Os dois ao mesmo tempo
+      dobram o custo.
+- [ ] **Segredos** gerados uma vez: `openssl rand -hex 32` para `DbPassword` e
+      outro para `JwtSecret`.
+- [ ] **Tags** `sha-<7>` do backend e do frontend (imagem única —
+      [runbook §1.3](../../docs/aws-learner-lab.md#13-escolha-as-tags-das-imagens)).
+- [ ] **`InfraRef`:** tag ou hash de commit deste repositório que contenha a
+      pasta `aws/` (é de lá que as instâncias baixam o bootstrap). Prefira o
+      hash de um commit da `main` a usar `main`.
 
-| Parameter | Tipo | Padrão | Observação |
-| --- | --- | --- | --- |
-| `DbName` | String | `gini` | `AllowedPattern: ^[A-Za-z][A-Za-z0-9_]{0,62}$` |
-| `DbUser` | String | `gini_admin` | idem |
-| `DbPassword` | String | — | **`NoEcho: true`**, `MinLength: 8`, `MaxLength: 128`, `AllowedPattern` sem espaço, `/ ' " @ \ $` e crase |
-| `JwtSecret` | String | — | **`NoEcho: true`**, `MinLength: 32`, `AllowedPattern: ^[A-Za-z0-9+/=_.-]+$` |
-| `BackendTag` / `FrontendTag` | String | — | `AllowedPattern: ^sha-[0-9a-f]{7}$` (mais estrito que o bootstrap: só tags imutáveis) |
-| `BackendImage` / `FrontendImage` | String | imagens do ghcr.io | minúsculas, sem tag |
-| `AppEnvironment` | String | `staging` | `AllowedValues: [dev, staging, production]` |
-| `EnableMailpit` | String | `true` | `AllowedValues: ["true", "false"]` |
-| `InfraRef` | String | — | **sem padrão** `main`: obrigar tag ou commit |
-| `InstanceType` | String | `t3.small` | `AllowedValues: [t3.micro, t3.small, t3.medium]` (x86_64; imagens só amd64) |
-| `DbEngineVersion` | String | `17` (major) | conferir as versões disponíveis na região |
-| `AmiId` | `AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>` | `/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64` | ⚠️ conferir se o Learner Lab lê parâmetros públicos do SSM; senão, `AWS::EC2::Image::Id` informado à mão |
+## 2. Parâmetros
 
-Os `SMTP_*` só entram se um dia houver SMTP real (`EnableMailpit=false`).
-`COMPOSE_VERSION`/`COMPOSE_SHA256`, `HEALTH_TIMEOUT` e `DRY_RUN` **não** viram
-parâmetros: ficam com o padrão do script. `AWS_REGION` vem de `AWS::Region`.
-
-`Metadata: AWS::CloudFormation::Interface` agrupa os parâmetros (Banco,
-Segredos, Imagens, Instâncias) para o formulário do console.
-
-## 2. Recursos e dependências
-
-Mesma ordem do runbook. As dependências saem naturalmente das referências
-(`!Ref`/`!GetAtt`); `DependsOn` explícito só onde indicado.
-
-```
-VPC ─┬─ InternetGateway + VPCGatewayAttachment
-     ├─ SubnetPublicA/B (MapPublicIpOnLaunch: true) ─ RouteTablePublic ─ Route 0.0.0.0/0 → IGW
-     └─ SubnetPrivateA/B ─ RouteTablePrivate (sem rota para a internet; sem NAT)
-SgAlb ← SgEc2 (SourceSecurityGroupId: SgAlb) ← SgDb (SourceSecurityGroupId: SgEc2)
-DbSubnetGroup (privadas) → GiniDb (SgDb)
-TgFrontend (3000, /api/health)   TgBackend (8080, /actuator/health)
-GiniLb (públicas, SgAlb) → ListenerHttp80 → TgFrontend
-                         → ListenerHttp8080 → TgBackend
-LaunchTemplate (AmiId, InstanceType, SgEc2, LabInstanceProfile, IMDSv2, UserData)
-     └─ UserData usa GiniDb.Endpoint.Address e GiniLb.DNSName
-App1 (SubnetPublicA)  App2 (SubnetPublicB)   [DependsOn: RoutePublicDefault]
-     └─ registradas em TgFrontend e TgBackend via Targets do TargetGroup
-```
-
-| Recurso | Tipo | Pontos de atenção |
+| Parâmetro | Padrão | O que informar |
 | --- | --- | --- |
-| `Vpc`, sub-redes, IGW, rotas | `AWS::EC2::*` | CIDR `10.0.0.0/16`; AZs com `!Select [0, !GetAZs ""]` e `[1, …]` |
-| `SgAlb`, `SgEc2`, `SgDb` | `AWS::EC2::SecurityGroup` | regras de entrada exatamente como no runbook §3; nenhuma porta 22 |
-| `DbSubnetGroup` | `AWS::RDS::DBSubnetGroup` | duas sub-redes privadas |
-| `GiniDb` | `AWS::RDS::DBInstance` | `db.t4g.micro`, `AllocatedStorage: 20`, `StorageType: gp3`, `MultiAZ: false`, `PubliclyAccessible: false`, `DBName: !Ref DbName`, `DeletionProtection: false`, `DeletionPolicy: Delete` + `UpdateReplacePolicy: Delete` (laboratório), sem `MonitoringRoleArn` |
-| `TgFrontend`, `TgBackend` | `AWS::ElasticLoadBalancingV2::TargetGroup` | `HealthCheckPath`, `Matcher: {HttpCode: "200"}`, `Targets` com `App1`/`App2` |
-| `GiniLb` | `AWS::ElasticLoadBalancingV2::LoadBalancer` | `Name: gini-lb`, `Scheme: internet-facing` |
-| `ListenerHttp80`, `ListenerHttp8080` | `AWS::ElasticLoadBalancingV2::Listener` | ação `forward` |
-| `LaunchTemplate` | `AWS::EC2::LaunchTemplate` | `IamInstanceProfile: {Name: LabInstanceProfile}`, `MetadataOptions.HttpTokens: required`, volume 20 GiB gp3 |
-| `App1`, `App2` | `AWS::EC2::Instance` | `LaunchTemplate` + `SubnetId` + `Tags: Name=gini-app1/2` |
+| `BackendTag` / `FrontendTag` | — | `sha-<7>` (o template só aceita esse formato) |
+| `InfraRef` | — | tag ou commit deste repositório |
+| `DbPassword` / `JwtSecret` | — | os segredos do §1 (`NoEcho`) |
+| `AlertEmail` | vazio | e-mail para os alertas (opcional) |
+| `NamePrefix` | `gini` | troque se já houver recursos `gini-*` na conta |
+| `AppEnvironment` | `staging` | — |
+| `EnableMailpit` | `true` | — |
+| `EnableMonitoring` | `true` | `false` se o lab negar CloudWatch/SNS (§8) |
+| `DbName` / `DbUser` | `gini` / `gini_admin` | — |
+| `DbEngineVersion` | `17` | a major (ou `17.x`) disponível na região |
+| `DbInstanceClass` | `db.t4g.micro` | — |
+| `InstanceType` | `t3.small` | `t3.micro` só aceitando o risco de memória |
+| `AmiId` | AL2023 x86_64 (parâmetro público do SSM) | — |
+| `InstanceProfileName` | `LabInstanceProfile` | — |
+| `BackendImage` / `FrontendImage` | imagens do ghcr.io | — |
 
-## 3. UserData e o DNS do ALB
+## 3. Criar a stack pelo console
 
-O `UserData` do `LaunchTemplate` é o **mesmo texto** de
-[`../user-data.sh`](../user-data.sh), com cada valor do bloco `PREENCHA AQUI`
-trocado por uma referência do `Fn::Sub`:
+1. Baixe o [`gini.yaml`](gini.yaml) (no GitHub, botão *Raw* → salvar), **da
+   mesma referência** que você vai usar em `InfraRef`.
+2. Console → **CloudFormation** → **Criar pilha** → **Com novos recursos
+   (padrão)**.
+3. **Preparar modelo:** *Escolher um modelo existente* → **Fazer upload de um
+   arquivo de modelo** → `gini.yaml` → **Próximo**.
+4. **Nome da pilha:** `gini` (ou o mesmo valor do `NamePrefix`). Preencha os
+   parâmetros do §2 → **Próximo**.
+5. **Opções:** deixe a *Função do IAM* **em branco** (a stack usa as
+   permissões do usuário do lab). Em *Comportamento em caso de falha*, escolha
+   **Preservar recursos provisionados com sucesso** na primeira vez — ajuda a
+   investigar uma falha. → **Próximo** → **Enviar**.
+6. Acompanhe na aba **Eventos**. A criação leva **15–25 minutos**, quase todos
+   esperando o RDS.
 
-```yaml
-UserData: !Base64
-  Fn::Sub:
-    - |
-      #!/bin/bash
-      set -euo pipefail
-      export RDS_ENDPOINT='${DbHost}'
-      export ALB_DNS='${AlbDns}'
-      export DB_PASSWORD='${DbPassword}'
-      # ... demais variáveis do user-data.sh ...
-      curl -fsSL --retry 5 --retry-delay 5 -o /root/gini-bootstrap-ec2.sh \
-        "https://raw.githubusercontent.com/PI-AMS-2025-2026/banco-infra/$INFRA_REF/aws/bootstrap-ec2.sh"
-      bash /root/gini-bootstrap-ec2.sh
-    - DbHost: !GetAtt GiniDb.Endpoint.Address
-      AlbDns: !GetAtt GiniLb.DNSName
+## 4. Criar a stack pelo CloudShell (alternativa)
+
+```bash
+INFRA_REF=<commit-ou-tag>
+curl -fsSLO "https://raw.githubusercontent.com/PI-AMS-2025-2026/banco-infra/${INFRA_REF}/aws/cloudformation/gini.yaml"
+
+read -rsp 'DbPassword: ' DB_PASSWORD; echo
+read -rsp 'JwtSecret:  ' JWT_SECRET; echo
+
+aws cloudformation deploy \
+  --stack-name gini \
+  --template-file gini.yaml \
+  --parameter-overrides \
+      BackendTag=sha-XXXXXXX FrontendTag=sha-YYYYYYY InfraRef="${INFRA_REF}" \
+      DbPassword="${DB_PASSWORD}" JwtSecret="${JWT_SECRET}" \
+      AlertEmail=voce@exemplo.com
+
+unset DB_PASSWORD JWT_SECRET
+aws cloudformation describe-stacks --stack-name gini --query 'Stacks[0].Outputs' --output table
 ```
 
-- `ALB_DNS` vem de `!GetAtt GiniLb.DNSName` — não é preciso descobrir pela
-  API. Isso cria a dependência LaunchTemplate → ALB, que garante a ordem
-  "ALB antes das instâncias" do runbook.
-- O `user-data.sh` não usa a forma "cifrão + chave" do bash (nem em
-  comentários), justamente para não conflitar com o `Fn::Sub`. Manter essa
-  regra ao editar o arquivo.
-- Os valores `NoEcho` **continuam visíveis** no user data da instância
-  (`NoEcho` só esconde no console do CloudFormation). Mesmo risco aceito do
-  processo manual; alternativa em [`PARAMETERS.md` §3](../PARAMETERS.md#3-segredos).
-- Opcional: `cfn-signal`/`CreationPolicy` nas instâncias para a stack só ficar
-  `CREATE_COMPLETE` com o bootstrap concluído. Exige o pacote
-  `aws-cfn-bootstrap` na AMI e mais lógica no wrapper — avaliar na implementação.
+`read -rs` evita que os segredos fiquem no histórico do shell.
 
-## 4. IAM
+## 5. Depois de `CREATE_COMPLETE`
 
-Nenhum recurso IAM é criado (o Learner Lab não permite). O template usa o
-`LabInstanceProfile` existente por nome. A stack é criada pelo usuário do lab
-(que assume o `voclabs`/`LabRole`); se o console pedir uma *role de serviço*
-para o CloudFormation, escolha `LabRole` ou deixe em branco.
-⚠️ Confirmar no Learner Lab se a criação de stacks exige `CAPABILITY_IAM`
-(não deveria, já que não há recurso IAM).
+`CREATE_COMPLETE` significa que **a infraestrutura** existe, não que a
+aplicação já está no ar: o bootstrap ainda roda nas instâncias por
+**5–10 minutos**.
 
-## 5. Outputs
+1. Aba **Saídas** (*Outputs*): `AppUrl`, `ApiUrl`, `DashboardUrl`, `App1Id`,
+   `App2Id`.
+2. Se informou `AlertEmail`, **confirme a assinatura** no e-mail "AWS
+   Notification - Subscription Confirmation". Sem confirmar, nada chega.
+3. Espere os Target Groups `gini-tg-frontend` e `gini-tg-backend` ficarem com
+   2/2 destinos **Íntegros**. Acompanhar o bootstrap: Session Manager →
+   `sudo tail -f /var/log/gini-bootstrap.log`.
+4. Valide como no [runbook §10](../../docs/aws-learner-lab.md#10-validação).
+   Acesso às instâncias, Mailpit e troubleshooting da aplicação: runbook §11,
+   §12 e §16 (os nomes dos recursos são os mesmos).
 
-| Output | Valor |
-| --- | --- |
-| `AppUrl` | `!Sub "http://${GiniLb.DNSName}"` |
-| `ApiUrl` | `!Sub "http://${GiniLb.DNSName}:8080"` |
-| `RdsEndpoint` | `!GetAtt GiniDb.Endpoint.Address` |
-| `App1Id` / `App2Id` | `!Ref App1` / `!Ref App2` (para o túnel do Session Manager) |
+## 6. Monitoramento
 
-## 6. Destruição
+Só métricas que a AWS já coleta (ALB, Target Groups, EC2 e RDS) — nenhum
+agente na instância. Com `EnableMonitoring=false`, nada desta seção é criado.
 
-**Excluir a stack** substitui o runbook §15 inteiro: o CloudFormation apaga na
-ordem inversa das dependências. Para isso funcionar sem sobras:
-`DeletionProtection: false` e `DeletionPolicy: Delete` no RDS (sem snapshot
-final — é laboratório), nenhum recurso criado à mão dentro da VPC da stack.
+### 6.1 Alarmes
 
-## 7. Validação
+| Alarme (`<prefixo>-…`) | Métrica | Dispara quando | Nível |
+| --- | --- | --- | --- |
+| `frontend-fora-do-ar` | `HealthyHostCount` (TG frontend) | 0 instâncias saudáveis por 3 min | crítico |
+| `backend-fora-do-ar` | `HealthyHostCount` (TG backend) | 0 instâncias saudáveis por 3 min | crítico |
+| `frontend-instancia-nao-integra` | `UnHealthyHostCount` (TG frontend) | ≥ 1 não íntegra por 5 min | aviso |
+| `backend-instancia-nao-integra` | `UnHealthyHostCount` (TG backend) | ≥ 1 não íntegra por 5 min | aviso |
+| `erros-5xx` | `HTTPCode_Target_5XX_Count` | ≥ 10 respostas 5xx em 5 min | aviso |
+| `latencia-alta` | `TargetResponseTime` | média > 2 s por 10 min | aviso |
+| `app1-status-check` / `app2-status-check` | `StatusCheckFailed` (EC2) | verificação de status falha por 3 min | crítico |
+| `db-cpu-alta` | `CPUUtilization` (RDS) | > 80 % por 15 min | aviso |
+| `db-armazenamento-baixo` | `FreeStorageSpace` (RDS) | < 2 GiB livres | aviso |
+| `db-memoria-baixa` | `FreeableMemory` (RDS) | < 64 MiB por 15 min | aviso |
 
-Antes de versionar o template:
+Cada alarme notifica o tópico SNS `<prefixo>-alertas` ao entrar em alarme
+**e** ao voltar ao normal (OK).
+
+**Alarmes esperados (não são defeito):**
+
+- **Na criação da stack:** `frontend-fora-do-ar` e `backend-fora-do-ar`
+  disparam enquanto o bootstrap roda e voltam a OK quando os destinos ficam
+  íntegros.
+- **Ao parar as instâncias** (fim da sessão do lab ou para economizar): os
+  dois `…-fora-do-ar` disparam e ficam em alarme até as instâncias voltarem.
+  É o comportamento correto — o site está de fato fora do ar.
+
+### 6.2 Dashboard `<prefixo>-aws`
+
+Link na saída `DashboardUrl`. Mostra o estado dos alarmes, as instâncias
+saudáveis por Target Group, requisições e erros 4xx/5xx, o tempo de resposta
+(média e p90), CPU e créditos de CPU das EC2 e CPU, conexões, memória e
+armazenamento do RDS.
+
+### 6.3 O que **não** está incluído
+
+| Ausente | Por quê | Caminho |
+| --- | --- | --- |
+| Memória e disco das EC2 | não são métricas nativas | CloudWatch Agent no bootstrap (evolução prevista no ADR-014) |
+| Logs dos containers no CloudWatch Logs | exige trocar o driver de log | driver `awslogs` no `docker-compose.aws.yml` (idem) |
+| Monitoramento avançado do RDS, Synthetics | exigem role IAM nova (bloqueado no lab) | — |
+| Métricas de negócio da aplicação | dependem do código do backend | Micrometer no repositório `backend-java` |
+
+### 6.4 Custo do monitoramento
+
+Camada gratuita do CloudWatch: 10 alarmes, 3 dashboards e as métricas
+nativas; e-mails do SNS também têm cota gratuita. O 11º alarme custa cerca de
+US$ 0,10/mês. ⚠️ Confira os preços em <https://aws.amazon.com/cloudwatch/pricing/>.
+
+## 7. Atualizar, pausar e destruir
+
+**Nova versão da aplicação (tags) ou troca de parâmetro:** CloudFormation →
+`gini` → **Atualizar** → *Usar modelo atual* → altere os parâmetros →
+**Enviar**.
+
+- Mudar qualquer valor que vai para o user data (tags, senha, `InfraRef`, …)
+  **substitui as duas instâncias**: o CloudFormation cria instâncias novas,
+  troca os destinos dos Target Groups e só então apaga as antigas. A
+  aplicação fica fora do ar enquanto o bootstrap das novas roda (5–10 min) —
+  aceitável em homologação.
+- Mudar `DbPassword` também altera a senha do RDS (sem recriar o banco).
+- As migrations do Flyway rodam na primeira instância que subir a versão nova
+  e **não são revertidas** voltando a tag
+  ([ADR-006](../../docs/decisoes-tecnicas.md#adr-006--backup-pré-deploy-obrigatório-rollback-de-imagem-não-reverte-o-banco)).
+
+Não reexecute o bootstrap à mão com valores diferentes dos da stack: a stack
+deixa de representar o que está rodando e a próxima atualização desfaz a
+mudança.
+
+**Pausar:** pare as instâncias e o RDS pelos consoles do EC2 e do RDS, como no
+[runbook §14](../../docs/aws-learner-lab.md#14-fim-da-sessão-o-que-acontece-e-custos).
+O ALB continua cobrando.
+
+**Destruir:** CloudFormation → `gini` → **Excluir**. Remove tudo, inclusive o
+RDS (sem snapshot final) e o monitoramento, na ordem certa. Leva ~15 minutos.
+Depois confira EC2 → *Volumes* e RDS → *Snapshots*: nada com o prefixo deve
+sobrar.
+
+## 8. Falhas na criação
+
+Veja a aba **Eventos**, filtrando por `CREATE_FAILED`: o primeiro evento com
+falha é a causa; os seguintes são consequência.
+
+| Mensagem (resumo) | Causa | O que fazer |
+| --- | --- | --- |
+| `... already exists` (ALB, Target Group, RDS, launch template, grupo de sub-redes) | ambiente manual ou outra stack com o mesmo prefixo | outro `NamePrefix`, ou destrua o ambiente antigo |
+| `not authorized to perform: ssm:GetParameters` | o lab não deixa ler o parâmetro público da AMI | no `gini.yaml`, troque o tipo de `AmiId` para `AWS::EC2::Image::Id`, remova o `Default` e informe o ID da AMI AL2023 x86_64 (EC2 → *AMIs*) |
+| `Cannot find version 17... for postgres` | versão indisponível na região | `aws rds describe-db-engine-versions --engine postgres --query 'DBEngineVersions[].EngineVersion'` e informe uma em `DbEngineVersion` (avise o grupo: [ADR-008](../../docs/decisoes-tecnicas.md#adr-008--postgresql-17-postgres17-alpine)) |
+| `not authorized` em `cloudwatch:*` ou `sns:*` | o lab negou o monitoramento | recrie com `EnableMonitoring=false` |
+| `Invalid IamInstanceProfile name` | perfil de instância com outro nome | `InstanceProfileName` com o nome do perfil existente |
+| `... is not authorized to create ... role` | algum recurso tentou criar IAM | não deveria acontecer (o template não cria IAM); abra uma issue com o evento |
+
+Stack `CREATE_COMPLETE` mas a aplicação não sobe → é a mesma situação do
+processo manual: [runbook §16](../../docs/aws-learner-lab.md#16-troubleshooting).
+
+## 9. Validação
+
+Local, sem AWS (rode antes de abrir um PR que mexa no template ou no user data):
 
 ```bash
 pip install cfn-lint
-cfn-lint aws/cloudformation/gini.yaml
-aws cloudformation validate-template --template-body file://aws/cloudformation/gini.yaml   # no CloudShell
+cfn-lint --regions us-east-1 us-west-2 -- aws/cloudformation/gini.yaml
+bash aws/tests/test-cfn-user-data.sh     # user data do template == aws/user-data.sh
 ```
 
-E um ciclo completo no Learner Lab: criar a stack → 4/4 destinos íntegros →
-login → recuperação de senha → excluir a stack → conferir que nada sobrou.
-Só então o template entra no repositório (com um ADR atualizando o ADR-013).
+No CloudShell (sem criar nada):
 
-## 8. Riscos específicos do Learner Lab
+```bash
+aws cloudformation validate-template --template-body file://gini.yaml
+```
+
+**Primeiro ciclo no Learner Lab** (pendente; quem fizer, registre no PR ou no
+ADR-014): criar a stack → 4/4 destinos íntegros → login → recuperação de senha
+(Mailpit) → e-mail de alarme recebido e "OK" ao normalizar → parar uma
+instância e ver `…-instancia-nao-integra` disparar → excluir a stack → nada
+sobrou.
+
+## 10. Riscos específicos do Learner Lab
 
 | Risco | Mitigação |
 | --- | --- |
-| IAM restrito: sem roles novas, sem `MonitoringRoleArn` no RDS, sem Secrets Manager gerenciado | usar `LabInstanceProfile`; senha `NoEcho` autogerenciada; monitoramento avançado desligado |
-| Sem NAT: instâncias precisam de IP público para baixar imagens e falar com o SSM | instâncias nas sub-redes públicas com `MapPublicIpOnLaunch`; SG sem entrada direta |
+| IAM restrito (sem roles novas, sem `MonitoringRoleArn`, sem Secrets Manager gerenciado) | o template não cria IAM; usa `LabInstanceProfile`; monitoramento avançado do RDS desligado |
+| Segredos `NoEcho` continuam visíveis no user data das instâncias | risco aceito no ADR-013; segredos exclusivos deste ambiente |
+| Sem NAT: as instâncias precisam de IP público | sub-redes públicas com `MapPublicIpOnLaunch`; SG sem entrada direta |
 | Limites de tipo (EC2 nano–large, RDS micro–medium, sem Multi-AZ) | `AllowedValues` nos parâmetros; `MultiAZ: false` fixo |
-| Regiões (`us-east-1`/`us-west-2`) | `Rules`/`Conditions` recusando outras regiões |
-| Leitura de parâmetros públicos do SSM pode ser negada | fallback para `AmiId` informado à mão |
-| Instâncias paradas ao fim da sessão | sem impacto na stack; containers voltam sozinhos |
-| Orçamento | `Outputs` lembrando de excluir a stack; ALB cobra enquanto existir |
-| Credenciais do lab expiram a cada sessão | criar/excluir a stack pelo console ou CloudShell, não por pipeline |
+| Leitura de parâmetros públicos do SSM negada | instrução no §8 |
+| CloudWatch/SNS negados | `EnableMonitoring=false` |
+| `CREATE_COMPLETE` antes de a aplicação subir (sem `cfn-signal`) | §5; o alarme `…-fora-do-ar` mostra quando a aplicação ficou no ar |
+| Orçamento | saída `Lembrete`; excluir a stack ao terminar |

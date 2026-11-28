@@ -44,9 +44,14 @@ nem deploy automático para a AWS.
 | [`.env.aws.example`](.env.aws.example) | Modelo do `/opt/gini/aws/.env` (o real é gerado pelo bootstrap) |
 | [`bootstrap-ec2.sh`](bootstrap-ec2.sh) | Prepara a instância e sobe a aplicação. Idempotente, com `DRY_RUN=1` e `--help` |
 | [`user-data.sh`](user-data.sh) | Wrapper mínimo para o user data do launch template (e, no futuro, do CloudFormation) |
-| [`cloudformation/README.md`](cloudformation/README.md) | Desenho do template CloudFormation futuro (sem template nesta fase) |
+| [`cloudformation/gini.yaml`](cloudformation/gini.yaml) | Template CloudFormation: o ambiente inteiro numa stack, com dashboard e alarmes do CloudWatch |
+| [`cloudformation/README.md`](cloudformation/README.md) | Como criar, monitorar, atualizar e excluir a stack |
+| [`tests/test-cfn-user-data.sh`](tests/test-cfn-user-data.sh) | Confere que o user data do template espelha o `user-data.sh` |
 
-Procedimento completo no console: [`docs/aws-learner-lab.md`](../docs/aws-learner-lab.md).
+Dois caminhos, que criam o mesmo ambiente:
+
+- **manual, no console:** [`docs/aws-learner-lab.md`](../docs/aws-learner-lab.md);
+- **uma stack CloudFormation** (inclui monitoramento): [`cloudformation/README.md`](cloudformation/README.md).
 
 ## Fluxo
 
@@ -71,8 +76,12 @@ docker compose --env-file aws/.env.aws.example -f aws/docker-compose.aws.yml con
 docker compose --env-file aws/.env.aws.example -f aws/docker-compose.aws.yml --profile mailpit config
 
 # Scripts
-for f in aws/bootstrap-ec2.sh aws/user-data.sh; do bash -n "$f"; done
-shellcheck aws/bootstrap-ec2.sh aws/user-data.sh
+for f in aws/bootstrap-ec2.sh aws/user-data.sh aws/tests/*.sh; do bash -n "$f"; done
+shellcheck aws/bootstrap-ec2.sh aws/user-data.sh aws/tests/*.sh
+
+# Template CloudFormation (pip install cfn-lint) e sincronia do user data
+cfn-lint --regions us-east-1 us-west-2 -- aws/cloudformation/gini.yaml
+bash aws/tests/test-cfn-user-data.sh
 
 # Plano do bootstrap com valores fictícios (não altera nada; termina com 0)
 DRY_RUN=1 RDS_ENDPOINT=gini-db.exemplo.us-east-1.rds.amazonaws.com \
