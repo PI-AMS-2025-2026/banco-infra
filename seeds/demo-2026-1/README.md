@@ -156,6 +156,21 @@ Os PDFs não informam disponibilidade. O seed grava:
 Total: 4.344 linhas (756 das aulas + 3.588 extras). Essa disponibilidade extra
 não reflete a disponibilidade real de ninguém.
 
+### Cores das disciplinas (INVENTADAS)
+
+Os PDFs não informam cor, e sem ela todas as aulas aparecem com a mesma cor na
+grade. O `gerar_seed.py` atribui a cada disciplina uma cor da **paleta do
+sistema**: as 6 cores que a tela de disciplinas oferece (`CORES_DISCIPLINA` em
+`frontend-nextjs/src/lib/disciplinas.ts`). Assim, o formulário de edição e o
+filtro por cor da listagem continuam funcionando com os dados do seed.
+
+As disciplinas de cada turma (mesmo curso e período) recebem as cores em
+sequência, na ordem do código. Aulas vizinhas na grade tendem a ter cores
+diferentes, e turmas com mais de 6 disciplinas repetem cores. A atribuição é
+determinística, para o `seed.sql` continuar reprodutível. Se a paleta do
+frontend mudar, atualize `PALETA_CORES_DISCIPLINA` no `gerar_seed.py`; o
+`testar.sh` compara as duas quando encontra o clone do frontend.
+
 ### O que o `seed.sql` faz
 
 - Uma única transação (`BEGIN … COMMIT`) com `ON_ERROR_STOP`: qualquer erro
@@ -187,6 +202,9 @@ não reflete a disponibilidade real de ninguém.
   `bloco_horario.duracao` em minutos; quadro versão 1, `ATIVO`,
   `data_criacao` 2026-01-26 08:00, no período SEMESTRAL ou ANUAL conforme a
   coluna `tipo_periodo_atividade` de `cursos.csv`.
+- `disciplina.cor` com a paleta do sistema (ver "Cores das disciplinas"). Como
+  o seed só insere o que falta, disciplinas que já existiam no banco antes do
+  seed não têm a cor alterada.
 - Recursos (dados reais): tipo de recurso "Equipamento", recurso "Computador
   desktop" e `recurso_sala` com a quantidade de computadores dos LAB INF 01–06.
 - Os 9 coordenadores entram como `COORDENADOR`, com `id_curso`. A senha

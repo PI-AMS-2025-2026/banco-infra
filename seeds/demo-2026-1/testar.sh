@@ -20,7 +20,8 @@
 #       com o backup quebrado, o seed não roda;
 #    7. consultas de verificação: zero conflitos de sala/professor/turma por
 #       sobreposição de horário, todas as alocações com disponibilidade, um
-#       único quadro ATIVO por turma/período, senha BCrypt válida, admin intacto;
+#       único quadro ATIVO por turma/período, senha BCrypt válida, admin intacto,
+#       disciplinas com cor da paleta do sistema;
 #    8. pré-checagens: banco sem Flyway, conflito com alocação de outra origem
 #       e quadro de outra versão ATIVO abortam o seed sem gravar nada.
 #
@@ -28,6 +29,9 @@
 #   BACKEND_DIR     clone do backend-java   (padrão: ../backend-java ao lado deste repo)
 #   BACKEND_REF     ref das migrations      (padrão: origin/dev)
 #   MIGRATIONS_DIR  usa este diretório de migrations em vez de BACKEND_DIR/BACKEND_REF
+#   FRONTEND_DIR    clone do frontend-nextjs (padrão: ../frontend-nextjs ao lado deste repo);
+#                   se existir, confere que a paleta de cores do seed é a do frontend
+#   FRONTEND_REF    ref da paleta           (padrão: origin/dev)
 #   POSTGRES_IMAGE  padrão postgres:17-alpine
 #   FLYWAY_IMAGE    padrão flyway/flyway:11
 #
@@ -38,6 +42,8 @@ DIRETORIO_SEED="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RAIZ_REPO="$(cd "${DIRETORIO_SEED}/../.." && pwd)"
 BACKEND_DIR="${BACKEND_DIR:-${RAIZ_REPO}/../backend-java}"
 BACKEND_REF="${BACKEND_REF:-origin/dev}"
+FRONTEND_DIR="${FRONTEND_DIR:-${RAIZ_REPO}/../frontend-nextjs}"
+FRONTEND_REF="${FRONTEND_REF:-origin/dev}"
 POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres:17-alpine}"
 FLYWAY_IMAGE="${FLYWAY_IMAGE:-flyway/flyway:11}"
 ARQUIVO_SEED="${DIRETORIO_SEED}/seed.sql"
@@ -367,6 +373,25 @@ conferir "dia_semana só com os valores do enum (com acento)" "0" "$(sql_valor "
   WHERE dia_semana NOT IN ('SEGUNDA','TERÇA','QUARTA','QUINTA','SEXTA','SÁBADO')")"
 conferir "turma.codigo = <periodo>/<ano>" "0" "$(sql_valor "SELECT count(*) FROM turma WHERE codigo <> periodo || '/' || ano")"
 conferir "historico_versao_alocacao vazio" "0" "$(sql_valor "SELECT count(*) FROM historico_versao_alocacao")"
+paleta_seed() {  # paleta_seed <separador> <formato de cada cor>
+  python3 -c "
+import sys; sys.path.insert(0, '${DIRETORIO_SEED}')
+from gerar_seed import PALETA_CORES_DISCIPLINA as p; print(sys.argv[1].join(sys.argv[2] % c for c in p))" "$1" "$2"
+}
+PALETA_SEED="$(paleta_seed , '%s')"
+PALETA_SQL="$(paleta_seed , "'%s'")"
+conferir "263 disciplinas com cor da paleta do sistema" "263" \
+  "$(sql_valor "SELECT count(*) FROM disciplina WHERE cor IN (${PALETA_SQL})")"
+conferir "cores distintas dentro de cada turma (até 6, o tamanho da paleta)" "0" "$(sql_valor "
+  SELECT count(*) FROM (SELECT id_curso, periodo FROM disciplina GROUP BY 1, 2
+    HAVING count(DISTINCT cor) <> least(count(*), 6)) x")"
+if git -C "${FRONTEND_DIR}" rev-parse --verify -q "${FRONTEND_REF}:src/lib/disciplinas.ts" >/dev/null 2>&1; then
+  PALETA_FRONTEND="$(git -C "${FRONTEND_DIR}" show "${FRONTEND_REF}:src/lib/disciplinas.ts" \
+    | sed -n '/CORES_DISCIPLINA/,/as const/p' | grep -oE '#[0-9A-Fa-f]{6}' | tr 'A-F' 'a-f' | paste -sd, -)"
+  conferir "paleta do seed = CORES_DISCIPLINA do frontend (${FRONTEND_REF})" "${PALETA_FRONTEND}" "${PALETA_SEED}"
+else
+  printf '  --    paleta do frontend não conferida (clone ou %s ausente)\n' "${FRONTEND_REF}"
+fi
 conferir "usuário administrador intacto" "${ADMIN_ANTES}" \
   "$(sql_valor "SELECT id_usuario || ':' || email || ':' || senha || ':' || tipo_usuario FROM usuario WHERE tipo_usuario = 'ADMINISTRADOR'")"
 psql_teste -q -c "CREATE EXTENSION IF NOT EXISTS pgcrypto" >/dev/null

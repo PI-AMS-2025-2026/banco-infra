@@ -62,6 +62,20 @@ TIPO_RECURSO = "Equipamento"
 RECURSO = "Computador desktop"
 SALAS_COM_COMPUTADORES = [f"LAB INF 0{i}" for i in range(1, 7)]
 
+# Cores das disciplinas: a mesma paleta que a tela de disciplinas oferece
+# (CORES_DISCIPLINA em frontend-nextjs/src/lib/disciplinas.ts), na mesma
+# ordem. Usar só essas cores mantém o formulário de edição e o filtro por cor
+# da listagem coerentes com o que o seed grava. Os PDFs não informam cor:
+# o dado é INVENTADO, só para a grade ficar legível na demonstração.
+PALETA_CORES_DISCIPLINA = [
+    "#f5a623",  # Laranja
+    "#9b59b6",  # Roxo
+    "#4a6cf7",  # Azul
+    "#1abc9c",  # Turquesa
+    "#e84393",  # Rosa
+    "#2ecc71",  # Verde
+]
+
 
 # --------------------------------------------------------------------------- #
 # Leitura dos CSVs
@@ -125,6 +139,24 @@ def carregar_dados(diretorio: Path = DIRETORIO_DADOS) -> dict:
         if (a["inicio"], a["fim"]) not in d["bloco_por_horario"]:
             raise ValueError(f"aulas.csv: bloco inexistente {a['inicio']}-{a['fim']}")
     return d
+
+
+def calcular_cores(d: dict) -> dict[str, str]:
+    """Cor de cada disciplina (cod_disciplina -> hex da paleta).
+
+    As disciplinas de uma turma (mesmo curso e período) recebem as cores da
+    paleta em sequência, na ordem do código; assim, aulas vizinhas na grade
+    tendem a ter cores diferentes. Turmas com mais de 6 disciplinas repetem
+    cores. É determinístico: a mesma entrada gera sempre as mesmas cores.
+    """
+    por_turma: dict[tuple[str, str], list[str]] = {}
+    for x in d["disciplinas"]:
+        por_turma.setdefault((x["curso"], x["periodo"]), []).append(x["cod_disciplina"])
+    cores: dict[str, str] = {}
+    for codigos in por_turma.values():
+        for i, cod in enumerate(sorted(codigos)):
+            cores[cod] = PALETA_CORES_DISCIPLINA[i % len(PALETA_CORES_DISCIPLINA)]
+    return cores
 
 
 def periodo_do_curso(d: dict, nome_curso: str) -> dict:
@@ -274,10 +306,11 @@ def gerar_sql(d: dict) -> str:
     professores = sorted(
         ((p["nome"], p["email"], p["cidade"] or None, p["status"]) for p in d["professores"]), key=lambda p: p[1]
     )
+    cores = calcular_cores(d)
     disciplinas = sorted(
         (
             (x["cod_disciplina"], x["nome"], int(x["carga_horaria"]), x["tipo_disciplina"], int(x["periodo"]),
-             x["modalidade"] or None, x["curso"], x["tipo_sala"])
+             x["modalidade"] or None, x["curso"], x["tipo_sala"], cores[x["cod_disciplina"]])
             for x in d["disciplinas"]
         ),
         key=lambda x: x[0],
@@ -398,7 +431,7 @@ LOCK TABLE tipo_sala, tipo_recurso, recurso, recurso_sala, curso, professor,
     add(tabela_temporaria(
         "seed_disciplina",
         "cod TEXT NOT NULL,\nnome TEXT NOT NULL,\ncarga_horaria INTEGER NOT NULL,\ntipo_disciplina TEXT NOT NULL,\n"
-        "periodo INTEGER NOT NULL,\nmodalidade TEXT,\ncurso TEXT NOT NULL,\ntipo_sala TEXT NOT NULL",
+        "periodo INTEGER NOT NULL,\nmodalidade TEXT,\ncurso TEXT NOT NULL,\ntipo_sala TEXT NOT NULL,\ncor TEXT NOT NULL",
         disciplinas))
     add(tabela_temporaria(
         "seed_turma",
@@ -641,8 +674,8 @@ WHERE NOT EXISTS (SELECT 1 FROM recurso_sala rs WHERE rs.id_sala = y.id_sala AND
 ORDER BY y.ord;
 
 \echo 'disciplina'
-INSERT INTO disciplina (nome, carga_horaria, tipo_disciplina, periodo, modalidade, cod_disciplina, id_curso, id_tipo_sala)
-SELECT x.nome, x.carga_horaria, x.tipo_disciplina, x.periodo, x.modalidade, x.cod,
+INSERT INTO disciplina (nome, carga_horaria, tipo_disciplina, periodo, modalidade, cod_disciplina, cor, id_curso, id_tipo_sala)
+SELECT x.nome, x.carga_horaria, x.tipo_disciplina, x.periodo, x.modalidade, x.cod, x.cor,
        (SELECT c.id_curso FROM curso c WHERE c.nome = x.curso),
        (SELECT t.id_tipo_sala FROM tipo_sala t WHERE t.nome = x.tipo_sala)
 FROM seed_disciplina x
