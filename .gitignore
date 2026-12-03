@@ -14,6 +14,7 @@ images.env.previous
 
 # Artefatos locais
 *.dump
+__pycache__/
 *.tar.gz
 releases.log
 

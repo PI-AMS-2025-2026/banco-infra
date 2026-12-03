@@ -17,6 +17,7 @@ pressupõe acesso SSH ao servidor Ubuntu local.
 10. [Logs e inspeção](#10-logs-e-inspeção)
 11. [Troubleshooting](#11-troubleshooting)
 12. [Manutenção periódica](#12-manutenção-periódica)
+13. [Seed de demonstração](#13-seed-de-demonstração)
 
 ---
 
@@ -780,6 +781,52 @@ Se o volume foi removido por engano, restaure o backup mais recente (seção 9).
 | Trimestral | rotacionar `GHCR_PULL_TOKEN` ([`seguranca-runner.md`](seguranca-runner.md#28-rotação-do-pat-do-ghcrio)) |
 | Trimestral | atualizar o self-hosted runner (seção 3.2) |
 | Trimestral | rever o checklist de [`seguranca-runner.md`](seguranca-runner.md#4-checklist-de-revisão) |
+
+---
+
+## 13. Seed de demonstração
+
+Carrega em **staging** ou **production** os dados da apresentação final
+(Fatec Itu, 1º semestre de 2026: 9 cursos, 32 turmas, 756 aulas, 52
+professores fictícios e 9 coordenadores). Fonte, regras e o que é inventado:
+[`seeds/demo-2026-1/README.md`](../seeds/demo-2026-1/README.md).
+**Não roda em dev.**
+
+Pré-requisitos: o ambiente já implantado, com `gini-<env>-db` e
+`gini-<env>-backend` `healthy` (o Flyway do backend aplica as migrations até a
+1.0.9 no startup).
+
+```bash
+cd /opt/gini/infra && git pull
+
+# 1. simular: roda tudo numa transação que termina em ROLLBACK, sem backup
+sudo -u gha-runner ./scripts/seed-db.sh staging --dry-run
+
+# 2. aplicar: backup (scripts/backup-db.sh) -> seed -> contagens por tabela
+sudo -u gha-runner ./scripts/seed-db.sh staging
+
+# production: mesmos comandos, trocando o ambiente
+sudo -u gha-runner ./scripts/seed-db.sh production --dry-run
+sudo -u gha-runner ./scripts/seed-db.sh production
+```
+
+- **Idempotente:** rodar de novo não duplica nada (a saída mostra `INSERT 0 0`).
+- **Uma transação:** se qualquer pré ou pós-checagem falhar, o `psql` para, a
+  transação é desfeita e o banco fica como estava. A mensagem `SEED ABORTADO`
+  diz o motivo (Flyway desatualizado, alocação de outra origem em conflito —
+  listada uma a uma —, ou quadro de outra versão ativo para uma turma do seed).
+- **Falha no backup** aborta antes de tocar no banco.
+- Login dos coordenadores: e-mails de
+  [`coordenadores.csv`](../seeds/demo-2026-1/dados/coordenadores.csv), senha
+  `12345678`.
+- **Desfazer:** não há "unseed". Restaure o dump gerado pelo próprio
+  `seed-db.sh` (o mais recente em `/opt/gini/backups/<env>/` antes do seed),
+  conforme a [seção 9](#9-restauração). Use o mesmo caminho para voltar ao
+  estado do seed depois de editar quadros na demonstração.
+- **Mudou um CSV?** Valide, gere e teste localmente antes de commitar:
+  `python3 seeds/demo-2026-1/validar_dados.py`,
+  `python3 seeds/demo-2026-1/gerar_seed.py` e
+  `bash seeds/demo-2026-1/testar.sh`.
 
 ---
 
