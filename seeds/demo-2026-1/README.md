@@ -79,3 +79,162 @@ Todas as aulas de `dados/aulas.csv` passam pelas regras de negócio do backend
 9. **GEM.pdf** tem streams corrompidos, mas o conteúdo foi extraído por completo. "Fundamentos de Comunicação Empresarial" (GEM 4º semestre) aparece destacada em amarelo e foi tratada como aula normal.
 10. **Senha `12345678`:** funciona no login, porque o seed grava o hash diretamente. Ela não atende à política de senha do sistema (maiúscula e minúscula), então editar o coordenador pela tela exige uma senha nova.
 11. **Na apresentação:** a tela de alocação lista todos os períodos ativos. Escolha SEMESTRAL para cursos semestrais e ANUAL para Eventos, Mecatrônica e AMS; com o período errado, "Abrir ou criar quadro" cria um quadro vazio.
+
+---
+
+## No banco-infra: geração, validação e aplicação
+
+> As seções acima são a cópia do README da fonte (`seed-demo-2026-1/`). Esta
+> seção descreve o que o repositório de infraestrutura acrescenta. Os scripts de
+> `extracao/` e o `PROMPTS.md` citados acima ficaram na pasta de origem e não
+> foram copiados.
+
+### Arquivos
+
+| Arquivo | Conteúdo |
+| --- | --- |
+| `dados/` | Cópia dos CSVs (fonte canônica, versionada) |
+| `validar_dados.py` | Reimplementa sobre os CSVs as regras do `ValidarAlocacaoUseCase` do backend (branch dev). Sai com 1 e relatório se houver violação |
+| `gerar_seed.py` | Lê os CSVs e gera `seed.sql`. Determinístico |
+| `seed.sql` | Arquivo gerado e versionado. **Não edite à mão** |
+| `testar.sh` | Teste local com Docker (PostgreSQL descartável + Flyway) |
+
+### Requisitos
+
+- Python 3.10+; `gerar_seed.py` precisa do pacote [`bcrypt`](https://pypi.org/project/bcrypt/)
+  (`pip install bcrypt`). `validar_dados.py` usa só a biblioteca padrão.
+- Para o teste: Docker e um clone do `backend-java` ao lado deste repositório
+  (ou `BACKEND_DIR=/caminho`), de onde saem as migrations da branch `dev`.
+
+### Fluxo para mudar os dados
+
+```bash
+# 1. editar os CSVs em dados/ (e documentar a mudança neste README)
+python3 seeds/demo-2026-1/validar_dados.py      # precisa terminar com 0 violações
+python3 seeds/demo-2026-1/gerar_seed.py         # regrava seed.sql
+bash seeds/demo-2026-1/testar.sh                # teste completo com Docker
+```
+
+`gerar_seed.py --verificar` confere, sem gravar, se o `seed.sql` versionado é
+o que os CSVs geram (o `testar.sh` faz isso).
+
+### Regras que o validador reimplementa
+
+| Regra | Classe do backend |
+| --- | --- |
+| Conflito de turma, sala e professor | `ValidarConflitoTurmaBlocoHorarioUseCase`, `ValidarConflitoSalaBlocoHorarioUseCase`, `ValidarDisponibilidadeProfessorUseCase` |
+| Tipo de sala da disciplina = tipo da sala | `ValidarDisciplinaTipoSalaUseCase` |
+| Capacidade da sala ≥ nº de alunos | `ValidarCapacidadeSalaUseCase` |
+| Professor com no máximo 8h por dia e interjornada ≥ 11h | `ValidarCargaHorariaMaximaProfessorUseCase` |
+| Soma semanal da disciplina no quadro ≤ `carga_horaria × 60` min | `ValidarCargaHorariaDisciplinaUseCase` |
+| Coerência de curso entre quadro, turma e disciplina | `ValidarCoerenciaUseCase` |
+| Vínculo professor ↔ disciplina | `ValidarVinculoProfessorDisciplinaUseCase` |
+| Disponibilidade do professor para cada aula | `ValidarDisponibilidadeProfessorUseCase` |
+| Duplicidade de alocação | `ValidarDuplicidadeAlocacaoUseCase` |
+
+Diferença em relação ao backend: o backend compara conflitos pelo **id do
+bloco**. O validador (e as checagens do `seed.sql`) comparam pela
+**sobreposição real de horário**, porque há blocos de 45 e de 50 minutos que se
+sobrepõem (ex.: 07:40–08:30 e 07:50–08:35).
+
+A interjornada segue o algoritmo do backend: para cada dia com aula, compara com
+o último dia anterior com aula, de forma circular numa semana de 7 dias (o enum
+`DiaSemana` inclui `DOMINGO`). Por isso sexta → sábado conta 1 dia e sábado →
+segunda conta 2 dias.
+
+### Disponibilidade dos professores (parte é INVENTADA)
+
+Os PDFs não informam disponibilidade. O seed grava:
+
+1. **uma linha para cada aula** de `aulas.csv` (756), sem a qual o backend
+   recusaria a própria alocação; e
+2. **disponibilidade EXTRA, inventada** para a demonstração de arrastar e
+   soltar: de **segunda a sábado**, **todos os blocos dos turnos em que o
+   professor já dá aula** (manhã 07:00–13:00, tarde 13:00–18:45, noite
+   19:00–22:30). Um bloco pertence ao turno se cabe inteiro na faixa.
+
+Total: 4.344 linhas (756 das aulas + 3.588 extras). Essa disponibilidade extra
+não reflete a disponibilidade real de ninguém.
+
+### O que o `seed.sql` faz
+
+- Uma única transação (`BEGIN … COMMIT`) com `ON_ERROR_STOP`: qualquer erro
+  desfaz tudo.
+- **Idempotente:** cada tabela recebe `INSERT … SELECT … WHERE NOT EXISTS` pela
+  chave natural, porque várias tabelas não têm `UNIQUE` (então `ON CONFLICT` não
+  serve). Rodar de novo não duplica nada (a segunda execução mostra `INSERT 0 0`
+  em todas as tabelas).
+
+  | Tabela | Chave natural |
+  | --- | --- |
+  | `tipo_sala`, `tipo_recurso`, `recurso`, `curso` | `nome` |
+  | `professor`, `usuario` | `email` |
+  | `bloco_horario` | `hora_inicio`, `hora_fim` |
+  | `sala` | `codigo` |
+  | `recurso_sala` | `id_sala`, `id_recurso` |
+  | `disciplina` | `cod_disciplina` |
+  | `turma` | `id_curso`, `ano`, `periodo` |
+  | `periodo_atividade_quadro` | `ano`, `periodo`, `tipo_periodo_atividade_quadro` |
+  | `quadro_horario` | `id_turma`, `id_periodo_atividade_quadro`, `versao = 1` |
+  | `professor_disciplina` | `id_professor`, `id_disciplina` |
+  | `disponibilidade_professor` | `id_professor`, `dia_semana`, `id_bloco_horario` |
+  | `alocacao` | `id_quadro_horario`, `dia_semana`, `id_bloco_horario` |
+
+- **Nenhum ID fixo:** todo id é resolvido por subselect da chave natural.
+- Valores como o backend grava: `status` `ATIVO`; `dia_semana` com acento
+  (`TERÇA`, `SÁBADO`); `tipo_periodo_atividade_quadro` pelo **ordinal**
+  (0 = SEMESTRAL, 1 = ANUAL); `turma.codigo` = `<periodo>/<ano>`;
+  `bloco_horario.duracao` em minutos; quadro versão 1, `ATIVO`,
+  `data_criacao` 2026-01-26 08:00, no período SEMESTRAL ou ANUAL conforme a
+  coluna `tipo_periodo_atividade` de `cursos.csv`.
+- Recursos (dados reais): tipo de recurso "Equipamento", recurso "Computador
+  desktop" e `recurso_sala` com a quantidade de computadores dos LAB INF 01–06.
+- Os 9 coordenadores entram como `COORDENADOR`, com `id_curso`. A senha
+  `12345678` é gravada como hash BCrypt `$2a$`, custo 10, compatível com o
+  `BCryptPasswordEncoder` do Spring. Para o arquivo ser determinístico, o sal é
+  derivado do e-mail (SHA-256) em vez de aleatório — aceitável só porque a
+  senha é pública e de demonstração.
+- **Não** cria `historico_versao_alocacao` e **não** toca no usuário
+  administrador criado pela V1_0_1.
+
+**Pré-checagens** (abortam com `RAISE EXCEPTION` antes de inserir):
+
+1. `flyway_schema_history` tem a versão `1.0.9` aplicada com sucesso;
+2. chaves naturais usadas na resolução de ids não estão duplicadas no banco
+   (`sala.codigo`, blocos, quadro versão 1);
+3. o período de atividade do seed, se já existir, está `ATIVO`;
+4. não existe, para as turmas/períodos do seed, quadro que não seja o quadro
+   versão 1 `ATIVO` do seed (outra versão `ATIVA`, versão posterior ou a
+   versão 1 inativada);
+5. nenhuma alocação de **outra origem** conflita (mesma sala, professor ou
+   turma, mesmo dia, horários sobrepostos) com as aulas do seed. A mensagem
+   lista cada conflito. É do seed a alocação que está no quadro versão 1 da
+   turma, no período do seed, e ocupa o dia e bloco de uma aula do seed.
+
+**Pós-checagens** (antes do `COMMIT`): todas as 756 aulas gravadas; nenhum
+conflito por sobreposição envolvendo salas, professores ou turmas do seed;
+disponibilidade, vínculo professor-disciplina, tipo de sala, capacidade e
+coerência de curso em todas as alocações dos quadros do seed; um único quadro
+`ATIVO` por turma e período.
+
+As tabelas são travadas contra escrita (`SHARE ROW EXCLUSIVE`, leitura liberada)
+durante a transação, que leva poucos segundos.
+
+### Aplicação nos ambientes
+
+```bash
+cd /opt/gini/infra
+sudo -u gha-runner ./scripts/seed-db.sh staging --dry-run   # simula, termina em ROLLBACK
+sudo -u gha-runner ./scripts/seed-db.sh staging             # backup + seed
+```
+
+Detalhes em [`docs/runbook.md`](../../docs/runbook.md#13-seed-de-demonstração).
+
+**Depois da demonstração:** se a apresentação criar uma nova versão de quadro
+para uma turma do seed (ex.: copiar quadro), rodar o seed de novo **aborta** na
+pré-checagem 4 — de propósito, para não reativar a versão antiga. E se uma
+aula do seed foi **movida** (arrastar e soltar) dentro do quadro versão 1,
+rodar o seed de novo **recria a aula no horário original** sem apagar a movida
+(o seed só insere o que falta), e a disciplina fica com aulas a mais. Em ambos
+os casos, para voltar ao estado do seed, restaure o backup feito pelo
+`seed-db.sh` (`scripts/restore-db.sh`) em vez de rodar o seed de novo.

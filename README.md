@@ -74,9 +74,12 @@ As portas são configuráveis pelo `.env` de cada ambiente.
 │   ├── deploy.sh                   # deploy com backup, health check e rollback
 │   ├── backup-db.sh                # pg_dump validado + retenção
 │   ├── restore-db.sh               # pg_restore (destrutivo, exige --yes)
+│   ├── seed-db.sh                  # seed de demonstração em staging/production (backup antes)
 │   ├── lib/frontend-api-url.sh     # sanidade do frontend: API_URL e rótulo OCI (usado pelo deploy.sh)
 │   ├── tests/                      # testes simulados (sem servidor): bash scripts/tests/<teste>.sh
 │   └── systemd/                    # gini-backup@.service / gini-backup@.timer
+├── seeds/
+│   └── demo-2026-1/                # seed da apresentação: CSVs, validador, gerador, seed.sql, teste
 ├── .github/workflows/
 │   ├── deploy-dev.yml              # automático: repository_dispatch (dev)
 │   └── deploy.yml                  # manual: workflow_dispatch (staging/production)
@@ -241,6 +244,7 @@ backup diário validado com retenção, segredos fora do Git.
 | Documento | Para quê |
 | --- | --- |
 | [`docs/runbook.md`](docs/runbook.md) | preparar o servidor, deployar, rollback, backup/restore, logs, troubleshooting |
+| [`seeds/demo-2026-1/README.md`](seeds/demo-2026-1/README.md) | seed de demonstração (1º sem. 2026): origem dos dados, regras, como gerar, testar e aplicar |
 | [`docs/aws-learner-lab.md`](docs/aws-learner-lab.md) | implantar a homologação no AWS Learner Lab (VPC, SGs, RDS, ALB, EC2), custos e destruição |
 | [`aws/PARAMETERS.md`](aws/PARAMETERS.md) | parâmetros do bootstrap da AWS e mapeamento para CloudFormation |
 | [`aws/cloudformation/README.md`](aws/cloudformation/README.md) | criar a homologação da AWS com uma stack, monitoramento, atualização e exclusão |
