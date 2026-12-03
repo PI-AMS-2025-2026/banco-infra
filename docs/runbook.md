@@ -826,7 +826,62 @@ sudo -u gha-runner ./scripts/seed-db.sh production
 - **Mudou um CSV?** Valide, gere e teste localmente antes de commitar:
   `python3 seeds/demo-2026-1/validar_dados.py`,
   `python3 seeds/demo-2026-1/gerar_seed.py` e
-  `bash seeds/demo-2026-1/testar.sh`.
+  `bash seeds/demo-2026-1/testar.sh`. O seed só **insere o que falta**:
+  mudanças em dados que já existem no banco (por exemplo, a cor de uma
+  disciplina) não chegam a um ambiente já semeado. Nesse caso, recomece do zero
+  ([§13.1](#131-recomeçar-do-zero)).
+
+### 13.1 Recomeçar do zero
+
+Recria o banco vazio, como num primeiro deploy, e aplica o seed nele. Use
+quando o seed mudou depois de já ter sido aplicado, ou para voltar ao estado
+limpo da demonstração. O backend recria o schema pelo Flyway (inclusive o
+usuário administrador da V1_0_1), e nenhum dado é apagado à mão.
+
+> ⚠️ **Destrutivo:** apaga **todos** os dados do ambiente (usuários criados
+> pela tela, quadros editados, histórico). O backup do passo 1 é o caminho de
+> volta ([§9](#9-restauração)).
+
+Pré-requisitos: as versões desejadas de backend e frontend já implantadas no
+ambiente, e `/opt/gini/infra` atualizado (`git pull`) com o seed desejado.
+
+```bash
+ENV=staging            # ou production
+
+# 1. backup do estado atual
+cd /opt/gini/infra && git pull
+sudo -u gha-runner ./scripts/backup-db.sh "$ENV"
+
+# 2. parar o ambiente e apagar SÓ o volume do banco
+cd /opt/gini/"$ENV"
+sudo -u gha-runner docker compose -p gini-"$ENV" --env-file .env --env-file images.env \
+  -f docker-compose.yml down
+sudo -u gha-runner docker volume ls --filter name=gini-"$ENV"_db-data   # confira o nome
+sudo -u gha-runner docker volume rm gini-"$ENV"_db-data
+
+# 3. subir de novo: initdb cria o banco do .env e o Flyway aplica as migrations;
+#    --wait só retorna com db, backend e frontend healthy
+sudo -u gha-runner docker compose -p gini-"$ENV" --env-file .env --env-file images.env \
+  -f docker-compose.yml up -d --wait
+
+# 4. seed: simulação e aplicação
+cd /opt/gini/infra
+sudo -u gha-runner ./scripts/seed-db.sh "$ENV" --dry-run
+sudo -u gha-runner ./scripts/seed-db.sh "$ENV"
+
+# 5. conferência rápida: 756 alocações e 263 disciplinas com cor
+sudo -u gha-runner docker exec gini-"$ENV"-db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc \
+  "SELECT (SELECT count(*) FROM alocacao), (SELECT count(*) FROM disciplina WHERE cor IS NOT NULL)"'
+```
+
+- Apague o volume com `docker volume rm` explícito, e não com `down -v`, para
+  deixar claro o que some. Os outros ambientes têm volumes próprios
+  (`gini-<env>_db-data`) e não são afetados.
+- Depois do passo 3, o login de administrador volta a ser o criado pela
+  V1_0_1. Os coordenadores do seed usam a senha `12345678`.
+- Se o passo 3 não terminar `healthy`, confira os logs do backend
+  ([§10](#10-logs-e-inspeção)) antes de rodar o seed. O `seed-db.sh` também
+  recusa rodar com o backend fora do ar.
 
 ---
 
