@@ -1,0 +1,27 @@
+codigo,tipo_sala,capacidade,fonte_capacidade,observacao
+A DEFINIR AMSP,Sala de Aula,40,inventada,Sala não definida no PDF (SALA 9¾ / SALA xxx); sala fictícia
+A DEFINIR GEM,Sala de Aula,40,inventada,Sala não definida no PDF (SALA 9¾ / SALA xxx); sala fictícia
+A DEFINIR MEC,Sala de Aula,40,inventada,Sala não definida no PDF (SALA 9¾ / SALA xxx); sala fictícia
+LAB INF 01,Laboratório,20,real: nº de computadores na planilha de laboratórios 2º sem 2026,
+LAB INF 02,Laboratório,19,real: nº de computadores na planilha de laboratórios 2º sem 2026,
+LAB INF 03,Laboratório,30,real: nº de computadores na planilha de laboratórios 2º sem 2026,
+LAB INF 04,Laboratório,30,real: nº de computadores na planilha de laboratórios 2º sem 2026,
+LAB INF 05,Laboratório,30,real: nº de computadores na planilha de laboratórios 2º sem 2026,
+LAB INF 06,Laboratório,30,real: nº de computadores na planilha de laboratórios 2º sem 2026,
+LAB MECÂNICA,Laboratório,40,inventada,
+LAB METALOG,Laboratório,40,inventada,
+LAB SIST INT,Laboratório,40,inventada,
+LAB SIST INT 1,Laboratório,40,inventada,
+SALA 01,Sala de Aula,40,inventada,
+SALA 02,Sala de Aula,40,inventada,
+SALA 03,Sala de Aula,40,inventada,
+SALA 04,Sala de Aula,40,inventada,
+SALA 05,Sala de Aula,40,inventada,
+SALA 06,Sala de Aula,40,inventada,
+SALA 07,Sala de Aula,40,inventada,
+SALA 08,Sala de Aula,40,inventada,
+SALA 09,Sala de Aula,40,inventada,
+SALA 10,Sala de Aula,40,inventada,
+SALA 11,Sala de Aula,40,inventada,
+SALA 12,Sala de Aula,40,inventada,
+SALA MAKER,Sala Maker,40,inventada,

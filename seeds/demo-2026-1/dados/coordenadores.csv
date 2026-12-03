@@ -1,0 +1,10 @@
+nome,email,curso,tipo_usuario,status,senha,observacao
+Lucimar Canonico De Santi,lucimar.desanti@fatec.example,Análise e Desenvolvimento de Sistemas,COORDENADOR,ATIVO,12345678,E-mail inventado (domínio .example).
+Sérgio Salgado,sergio.salgado@fatec.example,Gestão da Tecnologia da Informação,COORDENADOR,ATIVO,12345678,E-mail inventado (domínio .example). Divergência na fonte: horários da coordenação citam José Henrique Sbrocco; usado o nome da página do curso
+Rosa Maria Marciani,rosa.marciani@fatec.example,Gestão Empresarial,COORDENADOR,ATIVO,12345678,E-mail inventado (domínio .example).
+Luciane Panisson,luciane.panisson@fatec.example,Gestão de Eventos,COORDENADOR,ATIVO,12345678,E-mail inventado (domínio .example). Divergência na fonte: horários da coordenação citam Juliana Lima; usado o nome da página do curso
+Luciane Panisson,luciane.panisson.semestral@fatec.example,Gestão de Eventos – Grade Semestral,COORDENADOR,ATIVO,12345678,E-mail inventado (domínio .example). Segundo login: o usuário só pode ter um curso
+André Batista de Almeida,andre.almeida@fatec.example,Mecatrônica Industrial,COORDENADOR,ATIVO,12345678,E-mail inventado (domínio .example).
+André Batista de Almeida,andre.almeida.semestral@fatec.example,Mecatrônica Industrial – Grade Semestral,COORDENADOR,ATIVO,12345678,E-mail inventado (domínio .example). Segundo login: o usuário só pode ter um curso
+Antonio Tadeu Maffeis,antonio.maffeis@fatec.example,AMS Análise e Desenvolvimento de Sistemas,COORDENADOR,ATIVO,12345678,E-mail inventado (domínio .example).
+Patrícia Machado Sampaio da Silva,patricia.sampaio@fatec.example,AMS Processos Gerenciais,COORDENADOR,ATIVO,12345678,E-mail inventado (domínio .example).

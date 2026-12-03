@@ -1,0 +1,3 @@
+ano,periodo,tipo_periodo_atividade_quadro,tipo_ordinal,data_inicio,data_fim,status,observacao
+2026,1,SEMESTRAL,0,2026-02-01,2026-06-30,ATIVO,"Datas inventadas; PDFs dizem apenas ""1º SEM 2026"""
+2026,1,ANUAL,1,2026-02-01,2026-12-18,ATIVO,"Datas inventadas; usado pelos cursos anuais (EVT, MEC, AMS)"
