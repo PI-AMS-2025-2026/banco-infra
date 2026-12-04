@@ -466,6 +466,72 @@ DELETE FROM quadro_horario WHERE versao = 2;
 UPDATE quadro_horario SET status = 'ATIVO' WHERE versao = 1;
 SQL
 
+# (d) e (e): como no backend, só ocupam horário as alocações de quadros ATIVOS
+#     com período sobreposto ao da aula do seed. A mesma intrusão de (b), num
+#     quadro INATIVO ou num período sem sobreposição com a aula (2º semestre x
+#     aula SEMESTRAL do 1º), NÃO aborta o seed.
+# A intrusão copia sala, dia e bloco de uma aula do seed do tipo de período
+# indicado (0 = SEMESTRAL, fev-jun; 1 = ANUAL, fev-dez).
+intrusao() {  # intrusao <status do quadro> <id do período> <tipo do período da aula copiada>
+  psql_teste -q > /dev/null <<SQL
+INSERT INTO professor (nome, email, cidade, status)
+VALUES ('Teste Outra Origem', 'teste.outra.origem@fatec.example', NULL, 'ATIVO');
+INSERT INTO turma (codigo, periodo, ano, numero_alunos, id_curso, status)
+SELECT '7/2026', 7, 2026, 10, id_curso, 'ATIVO' FROM curso WHERE nome = 'Análise e Desenvolvimento de Sistemas';
+INSERT INTO quadro_horario (versao, data_criacao, status, id_curso, id_turma, id_periodo_atividade_quadro)
+SELECT 1, now(), '$1', t.id_curso, t.id_turma, $2 FROM turma t WHERE t.periodo = 7;
+INSERT INTO alocacao (dia_semana, id_bloco_horario, id_disciplina, id_professor, id_quadro_horario, id_sala, id_turma)
+SELECT a.dia_semana, a.id_bloco_horario, a.id_disciplina,
+       (SELECT id_professor FROM professor WHERE email = 'teste.outra.origem@fatec.example'),
+       q.id_quadro_horario, a.id_sala, q.id_turma
+FROM (SELECT a.* FROM alocacao a
+      JOIN quadro_horario qa ON qa.id_quadro_horario = a.id_quadro_horario
+      JOIN periodo_atividade_quadro pa ON pa.id_periodo_atividade_quadro = qa.id_periodo_atividade_quadro
+      WHERE pa.tipo_periodo_atividade_quadro = $3
+      ORDER BY a.id_alocacao LIMIT 1) a
+CROSS JOIN quadro_horario q JOIN turma t ON t.id_turma = q.id_turma AND t.periodo = 7;
+SQL
+}
+remover_intrusao() {
+  psql_teste -q > /dev/null <<'SQL'
+DELETE FROM alocacao WHERE id_turma IN (SELECT id_turma FROM turma WHERE periodo = 7);
+DELETE FROM quadro_horario WHERE id_turma IN (SELECT id_turma FROM turma WHERE periodo = 7);
+DELETE FROM turma WHERE periodo = 7;
+DELETE FROM professor WHERE email = 'teste.outra.origem@fatec.example';
+DELETE FROM periodo_atividade_quadro WHERE ano = 2026 AND periodo = 2;
+SQL
+}
+
+PERIODO_SEED="$(sql_valor "SELECT id_periodo_atividade_quadro FROM periodo_atividade_quadro WHERE ano = 2026 AND periodo = 1 AND tipo_periodo_atividade_quadro = 0")"
+intrusao INATIVO "${PERIODO_SEED}" 0
+set +e
+psql_teste < "${ARQUIVO_SEED}" > "${TMP}/pre-inativo.txt" 2>&1; CODIGO=$?
+set -e
+conferir "mesma sala e horário num quadro INATIVO: seed passa" "0" "${CODIGO}"
+remover_intrusao
+
+PERIODO_SEGUINTE="$(sql_valor "INSERT INTO periodo_atividade_quadro (ano, periodo, data_inicio, data_fim, status, tipo_periodo_atividade_quadro)
+  VALUES (2026, 2, '2026-07-01', '2026-12-18', 'ATIVO', 0) RETURNING id_periodo_atividade_quadro" | head -n1)"
+intrusao ATIVO "${PERIODO_SEGUINTE}" 0
+set +e
+psql_teste < "${ARQUIVO_SEED}" > "${TMP}/pre-outro-periodo.txt" 2>&1; CODIGO=$?
+set -e
+conferir "aula SEMESTRAL (fev-jun) x quadro ATIVO do 2º semestre (jul-dez): seed passa" "0" "${CODIGO}"
+psql_teste -q -c "DELETE FROM alocacao WHERE id_turma IN (SELECT id_turma FROM turma WHERE periodo = 7)" > /dev/null
+psql_teste -q -c "DELETE FROM quadro_horario WHERE id_turma IN (SELECT id_turma FROM turma WHERE periodo = 7)" > /dev/null
+psql_teste -q -c "DELETE FROM turma WHERE periodo = 7" > /dev/null
+psql_teste -q -c "DELETE FROM professor WHERE email = 'teste.outra.origem@fatec.example'" > /dev/null
+
+# (f) contraponto: o 2º semestre se sobrepõe ao ANUAL (fev-dez), então a mesma
+#     intrusão contra uma aula de curso ANUAL é conflito real e aborta.
+intrusao ATIVO "${PERIODO_SEGUINTE}" 1
+set +e
+psql_teste < "${ARQUIVO_SEED}" > "${TMP}/pre-anual.txt" 2>&1; CODIGO=$?
+set -e
+conferir "aula ANUAL (fev-dez) x quadro ATIVO do 2º semestre: psql sai com 3" "3" "${CODIGO}"
+conferir_contem "conflito com o ANUAL listado como mesma sala" "${TMP}/pre-anual.txt" "mesma sala"
+remover_intrusao
+
 psql_teste < "${ARQUIVO_SEED}" > "${TMP}/seed-final.txt" 2>&1 || { cat "${TMP}/seed-final.txt"; exit 1; }
 conferir "depois de desfazer as intrusões, o seed volta a passar sem mudar nada" "${CONTAGEM_1}" "$(contagens)"
 
