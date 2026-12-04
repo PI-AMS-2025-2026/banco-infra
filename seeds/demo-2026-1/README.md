@@ -228,6 +228,10 @@ frontend mudar, atualize `PALETA_CORES_DISCIPLINA` no `gerar_seed.py`; o
    turma, mesmo dia, horários sobrepostos) com as aulas do seed. A mensagem
    lista cada conflito. É do seed a alocação que está no quadro versão 1 da
    turma, no período do seed, e ocupa o dia e bloco de uma aula do seed.
+   Como no backend, só contam alocações de quadros **ATIVOS** cujo período se
+   sobrepõe em datas ao da aula do seed: versões inativas de quadros e outros
+   semestres não ocupam horário. O ANUAL (fev–dez) se sobrepõe a qualquer
+   semestre do ano.
 
 **Pós-checagens** (antes do `COMMIT`): todas as 756 aulas gravadas; nenhum
 conflito por sobreposição envolvendo salas, professores ou turmas do seed;

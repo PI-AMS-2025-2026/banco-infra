@@ -6089,7 +6089,9 @@ $pre_quadro$;
 -- Pré-checagem 5: alocações de OUTRA origem que conflitam com as aulas do
 -- seed (mesma sala, professor ou turma, mesmo dia, horários sobrepostos).
 -- É do seed a alocação que está no quadro versão 1 da turma, no período do
--- seed, e ocupa o mesmo dia e bloco de uma aula do seed.
+-- seed, e ocupa o mesmo dia e bloco de uma aula do seed. Como no backend, só
+-- contam alocações de quadros ATIVOS cujo período se sobrepõe em datas ao
+-- período da aula do seed (versões inativas e outros semestres não ocupam).
 -- ---------------------------------------------------------------------------
 DO $pre_conflitos$
 DECLARE
@@ -6100,7 +6102,7 @@ BEGIN
         SELECT a.id_alocacao, a.dia_semana, b.hora_inicio, b.hora_fim,
                s.codigo AS sala, p.email, c.nome AS curso, t.ano AS turma_ano, t.periodo AS turma_periodo,
                q.versao, q.id_turma AS quadro_turma, pa.ano AS pa_ano, pa.periodo AS pa_periodo,
-               pa.tipo_periodo_atividade_quadro AS pa_tipo
+               pa.tipo_periodo_atividade_quadro AS pa_tipo, pa.data_inicio AS pa_inicio, pa.data_fim AS pa_fim
         FROM alocacao a
         JOIN bloco_horario b ON b.id_bloco_horario = a.id_bloco_horario
         JOIN sala s ON s.id_sala = a.id_sala
@@ -6109,6 +6111,7 @@ BEGIN
         JOIN curso c ON c.id_curso = t.id_curso
         JOIN quadro_horario q ON q.id_quadro_horario = a.id_quadro_horario
         JOIN periodo_atividade_quadro pa ON pa.id_periodo_atividade_quadro = q.id_periodo_atividade_quadro
+        WHERE q.status = 'ATIVO'
     ),
     outra_origem AS (
         SELECT e.* FROM existente e
@@ -6129,6 +6132,10 @@ BEGIN
         FROM outra_origem o
         JOIN seed_aula sa ON sa.dia = o.dia_semana
                          AND sa.hora_inicio < o.hora_fim AND o.hora_inicio < sa.hora_fim
+        JOIN seed_quadro sq ON sq.curso = sa.curso AND sq.turma_ano = sa.turma_ano AND sq.turma_periodo = sa.turma_periodo
+        JOIN seed_periodo sp ON sp.ano = sq.pa_ano AND sp.periodo = sq.pa_periodo AND sp.tipo = sq.pa_tipo
+                            AND (o.pa_inicio IS NULL OR o.pa_inicio <= sp.data_fim)
+                            AND (o.pa_fim IS NULL OR o.pa_fim >= sp.data_inicio)
         CROSS JOIN LATERAL (VALUES
             (CASE WHEN sa.sala = o.sala THEN 'mesma sala' END),
             (CASE WHEN sa.email = o.email THEN 'mesmo professor' END),
@@ -6352,9 +6359,15 @@ BEGIN
 
     -- Conflitos por sobreposição real de horário (sala, professor ou turma),
     -- em qualquer alocação que envolva uma sala, professor ou turma do seed.
+    -- Como no backend, só entre quadros ATIVOS com períodos sobrepostos.
     WITH al AS (
-        SELECT a.id_alocacao, a.dia_semana, b.hora_inicio, b.hora_fim, a.id_sala, a.id_professor, a.id_turma
-        FROM alocacao a JOIN bloco_horario b ON b.id_bloco_horario = a.id_bloco_horario
+        SELECT a.id_alocacao, a.dia_semana, b.hora_inicio, b.hora_fim, a.id_sala, a.id_professor, a.id_turma,
+               pa.data_inicio AS pa_inicio, pa.data_fim AS pa_fim
+        FROM alocacao a
+        JOIN bloco_horario b ON b.id_bloco_horario = a.id_bloco_horario
+        JOIN quadro_horario q ON q.id_quadro_horario = a.id_quadro_horario
+        JOIN periodo_atividade_quadro pa ON pa.id_periodo_atividade_quadro = q.id_periodo_atividade_quadro
+        WHERE q.status = 'ATIVO'
     ),
     do_seed AS (
         SELECT al.* FROM al
@@ -6372,6 +6385,8 @@ BEGIN
     FROM do_seed a1
     JOIN al a2 ON a2.id_alocacao > a1.id_alocacao AND a2.dia_semana = a1.dia_semana
               AND a1.hora_inicio < a2.hora_fim AND a2.hora_inicio < a1.hora_fim
+              AND (a1.pa_inicio IS NULL OR a2.pa_fim IS NULL OR a1.pa_inicio <= a2.pa_fim)
+              AND (a2.pa_inicio IS NULL OR a1.pa_fim IS NULL OR a2.pa_inicio <= a1.pa_fim)
               AND (a1.id_sala = a2.id_sala OR a1.id_professor = a2.id_professor OR a1.id_turma = a2.id_turma);
     IF v_n > 0 THEN
         RAISE EXCEPTION E'SEED ABORTADO (pós-checagem): % conflito(s) de horário:\n%', v_n, v_lista;
